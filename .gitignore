@@ -1,0 +1,54 @@
+# Environment & Secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.env
+*.key
+*.pem
+*.jks
+*.keystore
+local.properties
+
+# Android / Gradle
+.gradle/
+build/
+**/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.ap_
+*.aab
+*.dex
+
+# IDE / Editors
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+
+# Node / TypeScript / Web
+node_modules/
+dist/
+.turbo/
+.vite/
+*.tsbuildinfo
+coverage/
+
+# Go / Rust / Native builds
+bin/
+target/
+out/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs & temporary recordings
+*.log
+*.mkv
+*.mp4
+*.h264
+*.h265

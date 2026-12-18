@@ -1,0 +1,9 @@
+# XiaScreen — Initial Prompt Archive (`initial`)
+
+## Primary Prompt (2026-12-18 17:13:19 +07:00)
+
+I need you to deeply analyze how to screen copy, pc to phone bandwidth using wifi 4g or 5g or cable, and agentic ability for the project, and android application development. This folder is a project of Screen copy app between physical mobile phone into PC for stream purpose. Use this as git submodule https://github.com/genymobile/scrcpy. Use as FAST, light, and affordable as possibly can. My objective is able to stable connection phone-to-pc or browser of MINIMUM of 1080p 60fps! Create comprehensive plan into docs/plans/initial.prompt.txt and make everytime I do long prompt to be extracted into *.prompt.txt. Then you make comprehensive and detailed plan with the same prefix name with *.plan.md markdown file. This is the repo git@github-hobby:antinormies/XiaScreen.git
+
+## Follow-up Directive (2026-12-18 17:14:41 +07:00)
+
+use jev typescipt for handling decision! look at this machine key for that. Then I should not give you any input anymore now. MAKE PLAN FIRST! LET ME REVIEW FIRST. WORK ON feat/initialize branch and push to origin
