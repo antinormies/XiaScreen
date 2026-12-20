@@ -1,0 +1,18 @@
+{
+  "name": "@xiascreen/web-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-install WebCodecs + Web Audio browser and OBS Browser Source receiver embedded into xiascreen pc-bridge.",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "build": "node scripts/embed.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

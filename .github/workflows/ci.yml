@@ -1,0 +1,63 @@
+name: XiaScreen Dual-OS CI (Linux + Windows + Web + Jev Advisor)
+
+on:
+  push:
+    branches: [master, "feat/**", "fix/**"]
+  pull_request:
+    branches: [master]
+
+jobs:
+  web-and-jev:
+    name: TypeScript (web-client + tools/jev-advisor)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify tools/jev-advisor (offline)
+        working-directory: tools/jev-advisor
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+      - name: Verify web-client typecheck, tests, and C++ embed
+        working-directory: web-client
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build
+
+  cpp-linux:
+    name: C++20 Linux (ASan + UBSan & Release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Configure & Build Linux Debug (ASan + UBSan)
+        run: |
+          cmake --preset linux-debug
+          cmake --build --preset linux-debug -j"$(nproc)"
+          ctest --preset linux-debug --output-on-failure
+      - name: Configure & Build Linux Release
+        run: |
+          cmake --preset linux-release
+          cmake --build --preset linux-release -j"$(nproc)"
+          ctest --preset linux-release --output-on-failure
+          ./build/linux-release/pc-bridge/xiascreen --version
+
+  cpp-windows:
+    name: C++20 Windows (MSVC Release)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+      - name: Configure & Build Windows Release (MSVC /W4 /WX)
+        run: |
+          cmake --preset windows-release
+          cmake --build --preset windows-release
+          ctest --preset windows-release --output-on-failure
+          .\build\windows-release\pc-bridge\Release\xiascreen.exe --version

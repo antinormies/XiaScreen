@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>XiaScreen Listener</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --panel: rgba(18, 23, 34, 0.92);
+      --border: rgba(255, 255, 255, 0.1);
+      --text: #eef2f8;
+      --muted: #9aa7bd;
+      --accent: #3b82f6;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    body.obs-clean {
+      background: transparent;
+    }
+    body.transparent-standby #overlay {
+      opacity: 0;
+      pointer-events: none;
+    }
+    #hud {
+      height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .hud-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    #status-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--muted);
+      flex: 0 0 auto;
+    }
+    #status-dot[data-state="streaming"] { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    #status-dot[data-state="connecting"],
+    #status-dot[data-state="reconnecting"] { background: var(--warn); }
+    #device-label { font-weight: 600; white-space: nowrap; }
+    #stats-label { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .controls { display: flex; align-items: center; gap: 6px; }
+    button {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { background: rgba(255, 255, 255, 0.16); }
+    #btn-wifi { border-color: rgba(59, 130, 246, 0.55); background: rgba(59, 130, 246, 0.22); }
+    #stage {
+      position: relative;
+      width: 100%;
+      height: calc(100vh - 44px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    canvas#screen {
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      display: block;
+      touch-action: none;
+      user-select: none;
+    }
+    #overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
+      background: rgba(11, 14, 20, 0.86);
+      gap: 8px;
+    }
+    #overlay[hidden] { display: none; }
+    #overlay-title { font-size: 20px; font-weight: 600; }
+    #overlay-sub { font-size: 14px; color: var(--muted); max-width: 520px; }
+    #unmute-badge {
+      position: absolute;
+      bottom: 18px;
+      right: 18px;
+      background: var(--accent);
+      border: none;
+      padding: 9px 14px;
+      font-weight: 600;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+    }
+  </style>
+</head>
+<body>
+  <header id="hud">
+    <div class="hud-group">
+      <span id="status-dot" data-state="idle"></span>
+      <span id="device-label">XiaScreen Listening</span>
+      <span id="stats-label">Waiting for 1080p60 stream...</span>
+    </div>
+    <div class="controls">
+      <button id="btn-mute" type="button">Mute</button>
+      <button id="btn-screen-off" type="button">Screen Off</button>
+      <button id="btn-back" type="button">Back</button>
+      <button id="btn-home" type="button">Home</button>
+      <button id="btn-rotate" type="button">Rotate</button>
+      <button id="btn-wifi" type="button">Switch to Wi-Fi</button>
+    </div>
+  </header>
+  <main id="stage">
+    <canvas id="screen" width="1920" height="1080"></canvas>
+    <div id="overlay">
+      <div id="overlay-title">XiaScreen Listening</div>
+      <div id="overlay-sub">Plug in your Android phone via USB — 1080p60 video &amp; audio start automatically.</div>
+    </div>
+    <button id="unmute-badge" type="button" hidden>Click to Enable Audio</button>
+  </main>
+  <script type="module">/*__XIASCREEN_BUNDLE__*/</script>
+</body>
+</html>
