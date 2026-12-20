@@ -7,3 +7,18 @@ I need you to deeply analyze how to screen copy, pc to phone bandwidth using wif
 ## Follow-up Directive (2026-12-18 17:14:41 +07:00)
 
 use jev typescipt for handling decision! look at this machine key for that. Then I should not give you any input anymore now. MAKE PLAN FIRST! LET ME REVIEW FIRST. WORK ON feat/initialize branch and push to origin
+
+
+## Revision Directives (2026-12-20)
+
+- back to the project, do you think the plan is able to expand more by accessing low-level machine architecture by low-level program
+- my concern due to stability between mobile to linux machine and mobile to windows machine. do you able to solve that?
+- no, jev is supposed to use by you as LLM and Jev as decision model. do not use rust, use C++ which I more familiar about it
+- Confirmed clarifications:
+  - Jev (`@typesafe-ai/sdk` TypeScript) is a dev/autonomy tool for the coding LLM to resolve design/build choices without blocking on user input; XiaScreen itself stays pure C++20 + Kotlin + Web (100% local, zero runtime API dependency).
+  - Revise `docs/plans/initial.plan.md` and `AGENTS.md` directly in place for review.
+- my goal is able to listen to copyscreen seameslly, easy, plug and play, and pc can easily listen even in windows and linux
+- those 1-3 are good, but I didnt see clear MVP goals
+- set the package of the windows and linux and android to be teams.dream.xiascreen
+- set the package of the windows and linux and android to be works.dream-team.xiascreen
+- Confirmed unified package/app ID across Windows, Linux, and Android (due to Android hyphen restriction): works.dreamteam.xiascreen
