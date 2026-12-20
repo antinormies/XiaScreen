@@ -19,11 +19,36 @@ struct AdbDevice {
     bool is_tcp = false;
 };
 
+struct AdbReverseEntry {
+    std::string transport;
+    std::string remote;
+    std::string local;
+};
+
+enum class ReverseSetupStatus : std::uint8_t {
+    Mapped,
+    Conflict,
+    Failed,
+};
+
+struct ReverseListResult {
+    bool ok = false;
+    std::vector<AdbReverseEntry> entries;
+    std::string error;
+};
+
+// An absent override uses 5037. Invalid explicit values have no endpoint.
+[[nodiscard]] std::optional<std::uint16_t> parse_adb_server_port(
+    std::optional<std::string_view> override_port) noexcept;
 [[nodiscard]] std::vector<AdbDevice> parse_track_devices_payload(std::string_view payload);
 [[nodiscard]] std::optional<AdbDevice> select_preferred_device(const std::vector<AdbDevice>& devices);
 [[nodiscard]] std::optional<std::string> parse_ipv4_from_ip_output(std::string_view output);
+[[nodiscard]] std::vector<AdbReverseEntry> parse_reverse_list_output(std::string_view output);
+[[nodiscard]] std::optional<AdbReverseEntry> find_reverse_mapping(
+    const std::vector<AdbReverseEntry>& entries,
+    std::string_view remote_spec);
 
-// Watches ADB server (127.0.0.1:5037) using host:track-devices for instant plug-and-play events.
+// Watches the loopback ADB server using host:track-devices for instant plug-and-play events.
 class AdbDeviceTracker : public std::enable_shared_from_this<AdbDeviceTracker> {
 public:
     using DevicesCallback = std::function<void(std::vector<AdbDevice>)>;
@@ -45,6 +70,7 @@ private:
     asio::io_context& io_;
     std::filesystem::path adb_exe_;
     DevicesCallback on_devices_;
+    const std::optional<std::uint16_t> server_port_;
     asio::ip::tcp::socket socket_;
     asio::steady_timer retry_timer_;
     bool stopped_ = false;
@@ -70,6 +96,16 @@ public:
         std::uint16_t local_port,
         std::string& error_out) const;
     void remove_reverse(std::string_view serial, std::string_view abstract_socket_name) const;
+    [[nodiscard]] ReverseSetupStatus setup_tcp_reverse_no_rebind(
+        std::string_view serial,
+        std::uint16_t remote_port,
+        std::uint16_t local_port,
+        std::string& error_out) const;
+    [[nodiscard]] ReverseListResult list_reverses(std::string_view serial) const;
+    [[nodiscard]] bool remove_tcp_reverse(
+        std::string_view serial,
+        std::uint16_t remote_port,
+        std::string& error_out) const;
     [[nodiscard]] std::optional<std::string> query_device_wifi_ip(std::string_view serial) const;
     [[nodiscard]] std::optional<std::string> switch_device_to_wifi(
         std::string_view serial,

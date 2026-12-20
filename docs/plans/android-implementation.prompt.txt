@@ -1,0 +1,3 @@
+pretty good, now implement the android app into this project and make sure you act as orchestrator which orchestrate the codex and mainagy. Important! Let your worker do their job that you assign! You do not need to work but validate their work only!
+
+use jetpack library, compose and more latest MAD skills. Defined here https://github.com/android/skills. Crawl and pick all necessary to this project only

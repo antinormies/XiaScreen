@@ -1,7 +1,10 @@
 #include "adb/adb_client.hpp"
+#include "adb/companion_reverse_manager.hpp"
 #include "net/http_ws_server.hpp"
+#include "net/status_http_server.hpp"
 #include "platform/platform.hpp"
 #include "session/scrcpy_session.hpp"
+#include "status/companion_status.hpp"
 #include "xiascreen/protocol/control_codec.hpp"
 #include "xiascreen/version.hpp"
 #include "xiascreen/watchdog/session_watchdog.hpp"
@@ -143,24 +146,6 @@ void print_help() {
     return true;
 }
 
-[[nodiscard]] std::string escape_json(std::string_view raw) {
-    std::string out;
-    out.reserve(raw.size() + 8U);
-    for (const char c : raw) {
-        if (c == '"' || c == '\\') {
-            out.push_back('\\');
-            out.push_back(c);
-        } else if (c == '\n') {
-            out.append("\\n");
-        } else if (c == '\r') {
-            out.append("\\r");
-        } else if (static_cast<unsigned char>(c) >= 0x20U) {
-            out.push_back(c);
-        }
-    }
-    return out;
-}
-
 // Tiny zero-dependency JSON field extractors for flat browser control payloads.
 [[nodiscard]] std::optional<std::string> json_string_field(std::string_view json, std::string_view key) {
     const std::string needle = "\"" + std::string(key) + "\"";
@@ -226,6 +211,9 @@ public:
           adb_exe_(std::move(adb_exe)),
           server_jar_(std::move(server_jar)),
           os_name_(os_name),
+          watchdog_(xiascreen::watchdog::WatchdogConfig{
+              .connect_timeout = std::chrono::milliseconds{6000},
+          }),
           watchdog_timer_(io) {}
 
     [[nodiscard]] bool start(std::string& error_out) {
@@ -253,6 +241,21 @@ public:
             return false;
         }
 
+        status_server_ = std::make_shared<xiascreen::net::StatusHttpServer>(
+            io_,
+            [this]() { return build_companion_status_json(); },
+            0U);
+
+        if (!status_server_->start(error_out)) {
+            server_->stop();
+            return false;
+        }
+
+        companion_reverse_ = std::make_unique<xiascreen::adb::CompanionReverseManager>(
+            std::make_unique<xiascreen::adb::AdbReverseBackend>(adb_exe_),
+            xiascreen::status::kCompanionStatusRemotePort,
+            status_server_->bound_port());
+
         publish_status("Plug in your Android phone via USB — video & audio start automatically.");
 
         tracker_ = std::make_shared<xiascreen::adb::AdbDeviceTracker>(
@@ -268,12 +271,21 @@ public:
     }
 
     void stop() {
+        if (stopped_cleanup_done_) {
+            return;
+        }
+        stopped_cleanup_done_ = true;
         stopping_ = true;
         watchdog_timer_.cancel();
         if (tracker_) {
             tracker_->stop();
         }
         stop_active_session();
+        // Verify and remove our owned tcp:18765 reverse while the ephemeral status port is still held.
+        cleanup_companion_reverse("shutdown");
+        if (status_server_) {
+            status_server_->stop();
+        }
         if (server_) {
             server_->stop();
         }
@@ -281,6 +293,10 @@ public:
 
     [[nodiscard]] std::uint16_t bound_port() const noexcept {
         return server_ ? server_->bound_port() : 0U;
+    }
+
+    [[nodiscard]] std::uint16_t status_bound_port() const noexcept {
+        return status_server_ ? status_server_->bound_port() : 0U;
     }
 
 private:
@@ -326,6 +342,7 @@ private:
         if (!watchdog_.active_serial().empty() && watchdog_.active_serial() != preferred->serial) {
             (void)watchdog_.on_device_detached(watchdog_.active_serial(), now);
             stop_active_session();
+            cleanup_companion_reverse("device switch");
         }
 
         const auto action = watchdog_.on_device_attached(preferred->serial, now);
@@ -333,18 +350,70 @@ private:
     }
 
     void apply_watchdog_action(xiascreen::watchdog::WatchdogAction action, std::string_view note) {
+        using xiascreen::watchdog::SessionState;
         using xiascreen::watchdog::WatchdogAction;
         if (action == WatchdogAction::None) {
             return;
         }
         if (action == WatchdogAction::StopSession) {
             stop_active_session();
+            if (watchdog_.state() == SessionState::Idle) {
+                cleanup_companion_reverse("disconnect");
+            }
             publish_status(note);
             return;
         }
         if (action == WatchdogAction::StartSession || action == WatchdogAction::RestartSession) {
             start_session_for_active_serial();
         }
+    }
+
+    void ensure_companion_reverse(std::string_view serial) {
+        if (!companion_reverse_ || serial.empty()) {
+            return;
+        }
+        using xiascreen::adb::ReverseAttachOutcome;
+        std::string detail;
+        const auto outcome = companion_reverse_->attach_or_verify(serial, detail);
+        if (outcome == ReverseAttachOutcome::Mapped) {
+            std::cout << "[xiascreen] Companion status reverse active: phone 127.0.0.1:"
+                      << companion_reverse_->remote_port() << " -> pc 127.0.0.1:"
+                      << companion_reverse_->local_port() << "\n";
+        } else if (outcome == ReverseAttachOutcome::ConflictSkipped) {
+            std::cerr << "[xiascreen] Companion status reverse tcp:"
+                      << companion_reverse_->remote_port()
+                      << " skipped (existing mapping untouched): " << detail << "\n";
+        } else if (outcome == ReverseAttachOutcome::Failed) {
+            std::cerr << "[xiascreen] Companion status reverse tcp:"
+                      << companion_reverse_->remote_port() << " unavailable: " << detail << "\n";
+        }
+    }
+
+    void cleanup_companion_reverse(std::string_view reason) {
+        if (!companion_reverse_) {
+            return;
+        }
+        using xiascreen::adb::ReverseCleanupOutcome;
+        std::string detail;
+        const auto outcome = companion_reverse_->cleanup_owned(detail);
+        if (outcome == ReverseCleanupOutcome::OwnershipLostSkipped) {
+            std::cerr << "[xiascreen] Companion status reverse cleanup (" << reason
+                      << ") skipped: " << detail << "\n";
+        } else if (outcome == ReverseCleanupOutcome::RemoveFailed) {
+            std::cerr << "[xiascreen] Companion status reverse cleanup (" << reason
+                      << ") failed: " << detail << "\n";
+        }
+    }
+
+    [[nodiscard]] std::string build_live_status_message() const {
+        if (!active_session_) {
+            return "Live";
+        }
+        const auto m = active_session_->metrics();
+        if (m.width > 0U && m.height > 0U) {
+            return "Live " + std::to_string(m.width) + "x" + std::to_string(m.height);
+        }
+        return "Live";
     }
 
     void start_session_for_active_serial() {
@@ -354,8 +423,9 @@ private:
             return;
         }
 
-        publish_status("Launching 1080p60 stream on " + serial + "...");
+        ensure_companion_reverse(serial);
 
+        const std::string session_id = xiascreen::status::generate_opaque_session_id();
         auto new_session = std::make_shared<xiascreen::session::ScrcpySession>(
             io_,
             adb_exe_,
@@ -365,30 +435,39 @@ private:
             server_,
             xiascreen::session::SessionCallbacks{
                 .on_ready =
-                    [this](std::string_view device_name) {
-                        asio::post(io_, [this, name = std::string(device_name)]() {
-                            if (stopping_) return;
-                            watchdog_.on_stream_started(std::chrono::steady_clock::now());
-                            std::cout << "[xiascreen] Streaming 1080p60 from '" << name
-                                      << "' (" << watchdog_.active_serial() << ")\n";
-                            publish_status("Live 1080p60");
-                        });
+                    [this, session_id](std::string_view device_name) {
+                        if (stopping_ || active_session_id_ != session_id) {
+                            return;
+                        }
+                        watchdog_.on_stream_started(std::chrono::steady_clock::now());
+                        std::cout << "[xiascreen] Streaming from '" << device_name
+                                  << "' (" << watchdog_.active_serial() << ")\n";
+                        publish_status(build_live_status_message());
                     },
                 .on_metadata_updated =
-                    [this]() {
-                        asio::post(io_, [this]() {
-                            if (stopping_) return;
-                            publish_status("Live 1080p60");
-                        });
+                    [this, session_id]() {
+                        if (stopping_ || active_session_id_ != session_id) {
+                            return;
+                        }
+                        if (watchdog_.state() == xiascreen::watchdog::SessionState::Streaming) {
+                            publish_status(build_live_status_message());
+                        } else {
+                            publish_status("Connecting stream...");
+                        }
                     },
                 .on_frame_activity =
-                    [this]() {
+                    [this, session_id]() {
+                        if (stopping_ || active_session_id_ != session_id) {
+                            return;
+                        }
                         watchdog_.on_frame_received(std::chrono::steady_clock::now());
                     },
                 .on_ended =
-                    [this](std::string_view reason) {
-                        asio::post(io_, [this, msg = std::string(reason)]() {
-                            if (stopping_) return;
+                    [this, session_id](std::string_view reason) {
+                        asio::post(io_, [this, session_id, msg = std::string(reason)]() {
+                            if (stopping_ || active_session_id_ != session_id) {
+                                return;
+                            }
                             std::cerr << "[xiascreen] Session ended (" << msg << "); scheduling auto-recovery\n";
                             const auto action = watchdog_.on_stream_error(std::chrono::steady_clock::now());
                             apply_watchdog_action(action, "Recovering stream (" + msg + ")...");
@@ -396,18 +475,24 @@ private:
                     },
             });
 
+        active_session_ = new_session;
+        active_session_id_ = session_id;
+        publish_status("Launching stream on " + serial + "...");
+
         std::string err;
         if (!new_session->start(err)) {
+            new_session->stop();
+            active_session_id_.clear();
+            active_session_.reset();
             std::cerr << "[xiascreen] Failed to start session on " << serial << ": " << err << "\n";
             const auto action = watchdog_.on_stream_error(std::chrono::steady_clock::now());
             apply_watchdog_action(action, "Retrying connection...");
             return;
         }
-
-        active_session_ = std::move(new_session);
     }
 
     void stop_active_session() {
+        active_session_id_.clear();
         if (active_session_) {
             active_session_->stop();
             active_session_.reset();
@@ -541,38 +626,45 @@ private:
             return;
         }
         const auto m = active_session_ ? active_session_->metrics() : xiascreen::session::SessionMetrics{};
-        const std::string transport =
-            watchdog_.active_serial().empty()
-                ? ""
-                : (watchdog_.active_serial().find(':') != std::string::npos ? "wifi" : "usb");
+        const auto state =
+            (watchdog_.state() == xiascreen::watchdog::SessionState::Streaming &&
+             (!active_session_ || m.video_frames == 0U))
+                ? xiascreen::watchdog::SessionState::Connecting
+                : watchdog_.state();
+        const std::string_view transport = xiascreen::status::transport_for_serial(watchdog_.active_serial());
 
         std::ostringstream oss;
-        oss << R"({"type":"status","state":")" << xiascreen::watchdog::to_string(watchdog_.state())
-            << R"(","serial":")" << escape_json(watchdog_.active_serial())
-            << R"(","deviceName":")" << escape_json(m.device_name)
+        oss << R"({"type":"status","state":")" << xiascreen::watchdog::to_string(state)
+            << R"(","serial":")" << xiascreen::status::escape_json_string(watchdog_.active_serial())
+            << R"(","deviceName":")" << xiascreen::status::escape_json_string(m.device_name)
             << R"(","transport":")" << transport
             << R"(","width":)" << m.width
             << R"(,"height":)" << m.height
-            << R"(,"videoCodec":")" << xiascreen::protocol::codec_name(m.video_codec)
-            << R"(","audioCodec":")" << xiascreen::protocol::codec_name(m.audio_codec)
-            << R"(","message":")" << escape_json(message) << R"("})";
+            << R"(,"videoCodec":")" << xiascreen::status::codec_to_status_string(m.video_codec)
+            << R"(","audioCodec":")" << xiascreen::status::codec_to_status_string(m.audio_codec)
+            << R"(","message":")" << xiascreen::status::escape_json_string(message) << R"("})";
 
         server_->set_cached_status_json(oss.str());
     }
 
     [[nodiscard]] std::string build_health_json() const {
         const auto m = active_session_ ? active_session_->metrics() : xiascreen::session::SessionMetrics{};
+        const auto state =
+            (watchdog_.state() == xiascreen::watchdog::SessionState::Streaming &&
+             (!active_session_ || m.video_frames == 0U))
+                ? xiascreen::watchdog::SessionState::Connecting
+                : watchdog_.state();
         std::ostringstream oss;
         oss << R"({"ok":true,"appId":")" << xiascreen::kAppId
             << R"(","version":")" << xiascreen::kAppVersion
             << R"(","os":")" << os_name_
-            << R"(","state":")" << xiascreen::watchdog::to_string(watchdog_.state())
-            << R"(","serial":")" << escape_json(watchdog_.active_serial())
-            << R"(","deviceName":")" << escape_json(m.device_name)
+            << R"(","state":")" << xiascreen::watchdog::to_string(state)
+            << R"(","serial":")" << xiascreen::status::escape_json_string(watchdog_.active_serial())
+            << R"(","deviceName":")" << xiascreen::status::escape_json_string(m.device_name)
             << R"(","width":)" << m.width
             << R"(,"height":)" << m.height
-            << R"(,"videoCodec":")" << xiascreen::protocol::codec_name(m.video_codec)
-            << R"(","audioCodec":")" << xiascreen::protocol::codec_name(m.audio_codec)
+            << R"(,"videoCodec":")" << xiascreen::status::codec_to_status_string(m.video_codec)
+            << R"(","audioCodec":")" << xiascreen::status::codec_to_status_string(m.audio_codec)
             << R"(","videoFrames":)" << m.video_frames
             << R"(,"videoBytes":)" << m.video_bytes
             << R"(,"audioPackets":)" << m.audio_packets
@@ -580,6 +672,20 @@ private:
             << R"(,"clients":)" << (server_ ? server_->client_count() : 0U)
             << "}";
         return oss.str();
+    }
+
+    [[nodiscard]] std::string build_companion_status_json() const {
+        std::optional<xiascreen::session::SessionMetrics> metrics;
+        if (active_session_) {
+            metrics = active_session_->metrics();
+        }
+        const auto snapshot = xiascreen::status::build_companion_status_snapshot(
+            watchdog_.state(),
+            watchdog_.active_serial(),
+            active_session_id_,
+            metrics,
+            server_ ? server_->client_count() : 0U);
+        return xiascreen::status::serialize_companion_status_json(snapshot);
     }
 
     asio::io_context& io_;
@@ -590,9 +696,13 @@ private:
     xiascreen::watchdog::SessionWatchdog watchdog_;
     asio::steady_timer watchdog_timer_;
     std::shared_ptr<xiascreen::net::HttpWsServer> server_;
+    std::shared_ptr<xiascreen::net::StatusHttpServer> status_server_;
+    std::unique_ptr<xiascreen::adb::CompanionReverseManager> companion_reverse_;
     std::shared_ptr<xiascreen::adb::AdbDeviceTracker> tracker_;
     std::shared_ptr<xiascreen::session::ScrcpySession> active_session_;
+    std::string active_session_id_;
     bool stopping_ = false;
+    bool stopped_cleanup_done_ = false;
 };
 
 } // namespace
@@ -670,6 +780,8 @@ int main(int argc, char** argv) {
               << "  Browser UI : http://" << opts.host << ":" << daemon.bound_port() << "\n"
               << "  OBS Source : http://" << opts.host << ":" << daemon.bound_port() << "/obs\n"
               << "  Health API : http://" << opts.host << ":" << daemon.bound_port() << "/health\n"
+              << "  Status API : http://127.0.0.1:" << daemon.status_bound_port()
+              << "/status (phone reverse tcp:" << xiascreen::status::kCompanionStatusRemotePort << ")\n"
               << "  Mode       : Always-Listen (Plug in phone via USB)\n"
               << "========================================================\n"
               << std::flush;
