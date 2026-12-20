@@ -1,0 +1,20 @@
+{
+  "name": "@xiascreen/jev-advisor",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dev-time System One decision CLI powered by Jev (@typesafe-ai/sdk) for XiaScreen coding LLM autonomy (never shipped in XiaScreen runtime binaries).",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts",
+    "decide": "node --import tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@typesafe-ai/sdk": "^0.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}
