@@ -5,6 +5,22 @@
 namespace works::dreamteam::xiascreen::adb {
 namespace {
 
+TEST(AdbParserTest, UsesDefaultPortOnlyForAnAbsentOverride) {
+    EXPECT_EQ(parse_adb_server_port(std::nullopt), 5037U);
+    EXPECT_EQ(parse_adb_server_port("5039"), 5039U);
+    EXPECT_EQ(parse_adb_server_port("1"), 1U);
+    EXPECT_EQ(parse_adb_server_port("65535"), 65535U);
+}
+
+TEST(AdbParserTest, RejectsMalformedAndOutOfRangePortOverrides) {
+    for (const std::string_view value : {
+             "", "0", "65536", "9999999999999999999999999", "+5039", "-1", "5039x",
+             " 5039", "5039 ", "05039", "0x13af",
+         }) {
+        EXPECT_EQ(parse_adb_server_port(value), std::nullopt) << value;
+    }
+}
+
 TEST(AdbParserTest, ParsesTrackDevicesAndPrefersUsbOverTcp) {
     const std::string payload =
         "192.168.1.44:5555\tdevice\n"

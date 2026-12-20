@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -35,8 +36,8 @@ struct SessionMetrics {
     std::string device_name;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
-    protocol::CodecId video_codec = protocol::CodecId::H264;
-    protocol::CodecId audio_codec = protocol::CodecId::Disabled;
+    std::optional<protocol::CodecId> video_codec;
+    std::optional<protocol::CodecId> audio_codec;
     std::uint64_t video_frames = 0;
     std::uint64_t video_bytes = 0;
     std::uint64_t audio_packets = 0;
@@ -64,6 +65,9 @@ public:
     ~ScrcpySession();
 
     [[nodiscard]] bool start(std::string& error_out);
+    // Starts the loopback socket acceptor and scrcpy demuxers without invoking adb or spawning
+    // scrcpy-server; intended for deterministic in-process loopback verification.
+    [[nodiscard]] bool start_loopback_listener(std::uint16_t& local_port_out, std::string& error_out);
     void stop();
 
     void send_control_bytes(std::span<const std::byte> bytes);
@@ -74,6 +78,9 @@ public:
     [[nodiscard]] bool is_tcp() const noexcept { return serial_.find(':') != std::string::npos; }
 
 private:
+    [[nodiscard]] bool open_loopback_acceptor(std::uint16_t& local_port_out, std::string& error_out);
+    void initialize_stream_demuxers();
+    void mark_audio_disabled(bool only_if_unset);
     void accept_next_socket();
     void start_video_read();
     void start_audio_read();

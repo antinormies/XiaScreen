@@ -46,20 +46,17 @@ ScrcpySession::ScrcpySession(
       acceptor_(io),
       video_socket_(io),
       audio_socket_(io),
-      control_socket_(io) {}
+      control_socket_(io) {
+    if (!config_.enable_audio) {
+        metrics_.audio_codec = protocol::CodecId::Disabled;
+    }
+}
 
 ScrcpySession::~ScrcpySession() {
     stop();
 }
 
-bool ScrcpySession::start(std::string& error_out) {
-    stopped_.store(false);
-    end_notified_.store(false);
-
-    scid_ = generate_scid();
-    const std::string scid_hex = format_hex8(scid_);
-    abstract_socket_name_ = "scrcpy_" + scid_hex;
-
+bool ScrcpySession::open_loopback_acceptor(std::uint16_t& local_port_out, std::string& error_out) {
     std::error_code ec;
     const asio::ip::tcp::endpoint ep(asio::ip::make_address("127.0.0.1"), 0);
     acceptor_.open(ep.protocol(), ec);
@@ -78,19 +75,23 @@ bool ScrcpySession::start(std::string& error_out) {
         error_out = "Failed to listen on session acceptor: " + ec.message();
         return false;
     }
-    const std::uint16_t local_port = acceptor_.local_endpoint(ec).port();
-
-    const adb::AdbCommands adb_cmds(adb_exe_);
-    if (!adb_cmds.push_file(serial_, server_jar_, kRemoteServerJarPath, error_out)) {
-        error_out = "adb push scrcpy-server failed: " + error_out;
+    local_port_out = acceptor_.local_endpoint(ec).port();
+    if (ec || local_port_out == 0U) {
+        error_out = "Failed to determine session acceptor port: " + ec.message();
         return false;
     }
+    return true;
+}
 
-    if (!adb_cmds.setup_reverse(serial_, abstract_socket_name_, local_port, error_out)) {
-        error_out = "adb reverse failed: " + error_out;
-        return false;
+void ScrcpySession::initialize_stream_demuxers() {
+    {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        metrics_ = SessionMetrics{};
+        if (!config_.enable_audio) {
+            metrics_.audio_codec = protocol::CodecId::Disabled;
+        }
+        ready_fired_ = false;
     }
-    reverse_configured_ = true;
 
     expected_sockets_ = 1 + (config_.enable_audio ? 1 : 0) + (config_.enable_control ? 1 : 0);
     accepted_sockets_ = 0;
@@ -105,17 +106,19 @@ bool ScrcpySession::start(std::string& error_out) {
                         std::lock_guard<std::mutex> lock(metrics_mutex_);
                         metrics_.device_name.assign(name);
                     }
-                    if (!ready_fired_) {
-                        ready_fired_ = true;
-                        if (callbacks_.on_ready) {
-                            callbacks_.on_ready(name);
-                        }
+                    if (callbacks_.on_metadata_updated) {
+                        callbacks_.on_metadata_updated();
                     }
                 },
             .on_codec_header =
                 [this](protocol::CodecId codec) {
-                    std::lock_guard<std::mutex> lock(metrics_mutex_);
-                    metrics_.video_codec = codec;
+                    {
+                        std::lock_guard<std::mutex> lock(metrics_mutex_);
+                        metrics_.video_codec = codec;
+                    }
+                    if (callbacks_.on_metadata_updated) {
+                        callbacks_.on_metadata_updated();
+                    }
                 },
             .on_session_meta =
                 [this](const protocol::SessionMeta& session_meta) {
@@ -125,30 +128,36 @@ bool ScrcpySession::start(std::string& error_out) {
                         std::lock_guard<std::mutex> lock(metrics_mutex_);
                         metrics_.width = session_meta.width;
                         metrics_.height = session_meta.height;
-                        vcodec = metrics_.video_codec;
-                        acodec = metrics_.audio_codec;
+                        vcodec = metrics_.video_codec.value_or(protocol::CodecId::H264);
+                        acodec = metrics_.audio_codec.value_or(protocol::CodecId::Disabled);
                     }
-                    auto env = protocol::build_session_geometry_envelope(
-                        session_meta,
-                        vcodec,
-                        acodec,
-                        platform::now_epoch_us());
-                    ws_server_->set_cached_geometry_frame(std::move(env));
+                    if (ws_server_) {
+                        auto env = protocol::build_session_geometry_envelope(
+                            session_meta,
+                            vcodec,
+                            acodec,
+                            platform::now_epoch_us());
+                        ws_server_->set_cached_geometry_frame(std::move(env));
+                    }
                     if (callbacks_.on_metadata_updated) {
                         callbacks_.on_metadata_updated();
                     }
                 },
             .on_media_packet =
                 [this](const protocol::MediaPacketHeader& header, std::span<const std::byte> payload) {
+                    bool became_ready = false;
+                    std::string device_name;
                     {
                         std::lock_guard<std::mutex> lock(metrics_mutex_);
                         if (!header.is_config) {
                             ++metrics_.video_frames;
+                            if (!ready_fired_) {
+                                ready_fired_ = true;
+                                became_ready = true;
+                                device_name = metrics_.device_name;
+                            }
                         }
                         metrics_.video_bytes += payload.size();
-                    }
-                    if (callbacks_.on_frame_activity) {
-                        callbacks_.on_frame_activity();
                     }
 
                     std::uint8_t flags = 0;
@@ -158,18 +167,27 @@ bool ScrcpySession::start(std::string& error_out) {
                     if (header.is_keyframe) {
                         flags |= protocol::kWsFlagKeyFrame;
                     }
-                    auto env = protocol::build_media_envelope(
-                        protocol::WsMediaType::Video,
-                        flags,
-                        header.pts_us,
-                        platform::now_epoch_us(),
-                        payload);
+                    if (ws_server_) {
+                        auto env = protocol::build_media_envelope(
+                            protocol::WsMediaType::Video,
+                            flags,
+                            header.pts_us,
+                            platform::now_epoch_us(),
+                            payload);
 
-                    if (header.is_config) {
-                        ws_server_->set_cached_video_config_frame(std::move(env));
-                    } else {
-                        const bool droppable_delta = !header.is_keyframe;
-                        ws_server_->broadcast_binary_envelope(env, droppable_delta);
+                        if (header.is_config) {
+                            ws_server_->set_cached_video_config_frame(std::move(env));
+                        } else {
+                            const bool droppable_delta = !header.is_keyframe;
+                            ws_server_->broadcast_binary_envelope(env, droppable_delta);
+                        }
+                    }
+
+                    if (became_ready && callbacks_.on_ready) {
+                        callbacks_.on_ready(device_name);
+                    }
+                    if (!header.is_config && callbacks_.on_frame_activity) {
+                        callbacks_.on_frame_activity();
                     }
                 },
             .on_error =
@@ -178,6 +196,7 @@ bool ScrcpySession::start(std::string& error_out) {
                 },
         });
 
+    audio_demuxer_.reset();
     if (config_.enable_audio) {
         audio_demuxer_ = std::make_unique<protocol::ScrcpyStreamDemuxer>(
             protocol::StreamKind::Audio,
@@ -195,11 +214,11 @@ bool ScrcpySession::start(std::string& error_out) {
                             if (metrics_.width > 0 && metrics_.height > 0) {
                                 session_meta.width = metrics_.width;
                                 session_meta.height = metrics_.height;
-                                vcodec = metrics_.video_codec;
+                                vcodec = metrics_.video_codec.value_or(protocol::CodecId::H264);
                                 has_geometry = true;
                             }
                         }
-                        if (has_geometry) {
+                        if (has_geometry && ws_server_) {
                             auto env = protocol::build_session_geometry_envelope(
                                 session_meta,
                                 vcodec,
@@ -221,25 +240,87 @@ bool ScrcpySession::start(std::string& error_out) {
                             }
                             metrics_.audio_bytes += payload.size();
                         }
-                        std::uint8_t flags = 0;
-                        if (header.is_config) {
-                            flags |= protocol::kWsFlagConfig;
-                        }
-                        auto env = protocol::build_media_envelope(
-                            protocol::WsMediaType::Audio,
-                            flags,
-                            header.pts_us,
-                            platform::now_epoch_us(),
-                            payload);
-                        if (header.is_config) {
-                            ws_server_->set_cached_audio_config_frame(std::move(env));
-                        } else {
-                            ws_server_->broadcast_binary_envelope(env, true);
+                        if (ws_server_) {
+                            std::uint8_t flags = 0;
+                            if (header.is_config) {
+                                flags |= protocol::kWsFlagConfig;
+                            }
+                            auto env = protocol::build_media_envelope(
+                                protocol::WsMediaType::Audio,
+                                flags,
+                                header.pts_us,
+                                platform::now_epoch_us(),
+                                payload);
+                            if (header.is_config) {
+                                ws_server_->set_cached_audio_config_frame(std::move(env));
+                            } else {
+                                ws_server_->broadcast_binary_envelope(env, true);
+                            }
                         }
                     },
-                .on_error = {},
+                .on_error =
+                    [this](std::string_view) {
+                        mark_audio_disabled(false);
+                    },
             });
     }
+}
+
+void ScrcpySession::mark_audio_disabled(bool only_if_unset) {
+    bool updated = false;
+    {
+        std::lock_guard<std::mutex> lock(metrics_mutex_);
+        if (!only_if_unset || !metrics_.audio_codec.has_value()) {
+            if (metrics_.audio_codec != protocol::CodecId::Disabled) {
+                metrics_.audio_codec = protocol::CodecId::Disabled;
+                updated = true;
+            }
+        }
+    }
+    if (updated && callbacks_.on_metadata_updated) {
+        callbacks_.on_metadata_updated();
+    }
+}
+
+bool ScrcpySession::start_loopback_listener(std::uint16_t& local_port_out, std::string& error_out) {
+    stopped_.store(false);
+    end_notified_.store(false);
+
+    if (!open_loopback_acceptor(local_port_out, error_out)) {
+        return false;
+    }
+
+    initialize_stream_demuxers();
+    accept_next_socket();
+    return true;
+}
+
+bool ScrcpySession::start(std::string& error_out) {
+    stopped_.store(false);
+    end_notified_.store(false);
+
+    scid_ = generate_scid();
+    const std::string scid_hex = format_hex8(scid_);
+    abstract_socket_name_ = "scrcpy_" + scid_hex;
+
+    std::uint16_t local_port = 0;
+    if (!open_loopback_acceptor(local_port, error_out)) {
+        return false;
+    }
+
+    const adb::AdbCommands adb_cmds(adb_exe_);
+    if (!adb_cmds.push_file(serial_, server_jar_, kRemoteServerJarPath, error_out)) {
+        error_out = "adb push scrcpy-server failed: " + error_out;
+        return false;
+    }
+
+    if (!adb_cmds.setup_reverse(serial_, abstract_socket_name_, local_port, error_out)) {
+        error_out = "adb reverse failed: " + error_out;
+        return false;
+    }
+    reverse_configured_ = true;
+
+    initialize_stream_demuxers();
 
     // Start listening for scrcpy-server's sequential reverse connections BEFORE launching app_process.
     accept_next_socket();
@@ -391,7 +472,11 @@ void ScrcpySession::start_audio_read() {
     audio_socket_.async_read_some(
         asio::buffer(audio_read_buf_.data(), audio_read_buf_.size()),
         [this, self](std::error_code ec, std::size_t n) {
-            if (stopped_.load() || ec || n == 0U) {
+            if (stopped_.load()) {
+                return;
+            }
+            if (ec || n == 0U) {
+                mark_audio_disabled(true);
                 return; // Audio disabling or EOF must NOT kill the video stream!
             }
             if (!audio_demuxer_->feed(std::span<const std::byte>{audio_read_buf_.data(), n})) {

@@ -2,17 +2,82 @@
 #include "platform/platform.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <charconv>
+#include <cstdlib>
+#include <iostream>
 #include <sstream>
 
 namespace works::dreamteam::xiascreen::adb {
 
 namespace {
 
-constexpr std::uint16_t kAdbServerPort = 5037;
+constexpr std::uint16_t kAdbDefaultServerPort = 5037;
+
+[[nodiscard]] std::optional<std::uint16_t> configured_adb_server_port() {
+#if defined(_MSC_VER)
+    char* raw_port = nullptr;
+    std::size_t length = 0;
+    const auto copied = _dupenv_s(&raw_port, &length, "ANDROID_ADB_SERVER_PORT");
+    const std::unique_ptr<char, decltype(&std::free)> value(raw_port, &std::free);
+    if (copied != 0) {
+        return std::nullopt;
+    }
+    const char* port = value.get();
+#else
+    const char* port = std::getenv("ANDROID_ADB_SERVER_PORT");
+#endif
+    return parse_adb_server_port(port ? std::optional<std::string_view>(port) : std::nullopt);
+}
 
 [[nodiscard]] bool looks_like_tcp_serial(std::string_view serial) noexcept {
     return serial.find(':') != std::string_view::npos;
+}
+
+[[nodiscard]] bool is_adb_socket_spec(std::string_view token) noexcept {
+    static constexpr std::array<std::string_view, 6> kPrefixes = {
+        "tcp:",
+        "localabstract:",
+        "localreserved:",
+        "localfilesystem:",
+        "vsock:",
+        "acceptfd:",
+    };
+    for (const std::string_view prefix : kPrefixes) {
+        if (token.size() > prefix.size() && token.substr(0, prefix.size()) == prefix) {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] std::string to_lower_ascii(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (const char ch : input) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
+[[nodiscard]] std::vector<std::string_view> split_whitespace(std::string_view line) {
+    std::vector<std::string_view> tokens;
+    std::size_t pos = 0;
+    while (pos < line.size()) {
+        const std::size_t start = line.find_first_not_of(" \t", pos);
+        if (start == std::string_view::npos) {
+            break;
+        }
+        const std::size_t end = line.find_first_of(" \t", start);
+        if (end == std::string_view::npos) {
+            tokens.push_back(line.substr(start));
+            break;
+        }
+        tokens.push_back(line.substr(start, end - start));
+        pos = end;
+    }
+    return tokens;
 }
 
 [[nodiscard]] std::optional<std::size_t> parse_hex4(std::string_view hex) noexcept {
@@ -28,6 +93,24 @@ constexpr std::uint16_t kAdbServerPort = 5037;
 }
 
 } // namespace
+
+std::optional<std::uint16_t> parse_adb_server_port(std::optional<std::string_view> override_port) noexcept {
+    if (!override_port) {
+        return kAdbDefaultServerPort;
+    }
+    const auto text = *override_port;
+    // Older ADB versions treat a leading zero as octal. Accept canonical decimal ports.
+    if (text.empty() || text.front() == '0') {
+        return std::nullopt;
+    }
+    std::uint16_t port = 0;
+    const char* const end = text.data() + text.size();
+    const auto [parsed, ec] = std::from_chars(text.data(), end, port);
+    if (ec != std::errc{} || parsed != end) {
+        return std::nullopt;
+    }
+    return port;
+}
 
 std::vector<AdbDevice> parse_track_devices_payload(std::string_view payload) {
     std::vector<AdbDevice> devices;
@@ -108,6 +191,52 @@ std::optional<std::string> parse_ipv4_from_ip_output(std::string_view output) {
     return std::nullopt;
 }
 
+std::vector<AdbReverseEntry> parse_reverse_list_output(std::string_view output) {
+    std::vector<AdbReverseEntry> entries;
+    std::size_t pos = 0;
+    while (pos < output.size()) {
+        std::size_t eol = output.find('\n', pos);
+        if (eol == std::string_view::npos) {
+            eol = output.size();
+        }
+        std::string_view line = output.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1U);
+        }
+        pos = (eol < output.size()) ? (eol + 1U) : output.size();
+
+        if (line.empty()) {
+            continue;
+        }
+        const auto tokens = split_whitespace(line);
+        if (tokens.size() >= 3U && is_adb_socket_spec(tokens[1]) && is_adb_socket_spec(tokens[2])) {
+            entries.push_back(AdbReverseEntry{
+                .transport = std::string(tokens[0]),
+                .remote = std::string(tokens[1]),
+                .local = std::string(tokens[2]),
+            });
+        } else if (tokens.size() == 2U && is_adb_socket_spec(tokens[0]) && is_adb_socket_spec(tokens[1])) {
+            entries.push_back(AdbReverseEntry{
+                .transport = {},
+                .remote = std::string(tokens[0]),
+                .local = std::string(tokens[1]),
+            });
+        }
+    }
+    return entries;
+}
+
+std::optional<AdbReverseEntry> find_reverse_mapping(
+    const std::vector<AdbReverseEntry>& entries,
+    std::string_view remote_spec) {
+    for (const auto& entry : entries) {
+        if (entry.remote == remote_spec) {
+            return entry;
+        }
+    }
+    return std::nullopt;
+}
+
 AdbDeviceTracker::AdbDeviceTracker(
     asio::io_context& io,
     std::filesystem::path adb_executable,
@@ -115,10 +244,16 @@ AdbDeviceTracker::AdbDeviceTracker(
     : io_(io),
       adb_exe_(std::move(adb_executable)),
       on_devices_(std::move(on_devices)),
+      server_port_(configured_adb_server_port()),
       socket_(io),
       retry_timer_(io) {}
 
 void AdbDeviceTracker::start() {
+    if (!server_port_) {
+        std::cerr << "[xiascreen] Invalid ANDROID_ADB_SERVER_PORT. "
+                     "Use a decimal port from 1 to 65535 without leading zeros. ADB tracking is disabled.\n";
+        return;
+    }
     stopped_ = false;
     connect_and_track();
 }
@@ -139,7 +274,7 @@ void AdbDeviceTracker::connect_and_track() {
     socket_.close(ec);
     socket_ = asio::ip::tcp::socket(io_);
 
-    const asio::ip::tcp::endpoint ep(asio::ip::make_address("127.0.0.1"), kAdbServerPort);
+    const asio::ip::tcp::endpoint ep(asio::ip::address_v4::loopback(), *server_port_);
     auto self = shared_from_this();
     socket_.async_connect(ep, [this, self](std::error_code connect_ec) {
         if (stopped_) {
@@ -302,6 +437,81 @@ void AdbCommands::remove_reverse(std::string_view serial, std::string_view abstr
             "localabstract:" + std::string(abstract_socket_name),
         },
         std::chrono::milliseconds{3000});
+}
+
+ReverseSetupStatus AdbCommands::setup_tcp_reverse_no_rebind(
+    std::string_view serial,
+    std::uint16_t remote_port,
+    std::uint16_t local_port,
+    std::string& error_out) const {
+    error_out.clear();
+    const auto res = platform::run_command_capture(
+        {
+            adb_exe_.string(),
+            "-s",
+            std::string(serial),
+            "reverse",
+            "--no-rebind",
+            "tcp:" + std::to_string(remote_port),
+            "tcp:" + std::to_string(local_port),
+        },
+        std::chrono::milliseconds{3000});
+    if (res.exit_code == 0) {
+        return ReverseSetupStatus::Mapped;
+    }
+
+    error_out = res.output;
+    const std::string lower = to_lower_ascii(res.output);
+    if (lower.find("cannot rebind") != std::string::npos) {
+        return ReverseSetupStatus::Conflict;
+    }
+    return ReverseSetupStatus::Failed;
+}
+
+ReverseListResult AdbCommands::list_reverses(std::string_view serial) const {
+    const auto res = platform::run_command_capture(
+        {
+            adb_exe_.string(),
+            "-s",
+            std::string(serial),
+            "reverse",
+            "--list",
+        },
+        std::chrono::milliseconds{2500});
+    if (res.exit_code != 0) {
+        return ReverseListResult{
+            .ok = false,
+            .entries = {},
+            .error = res.output,
+        };
+    }
+    return ReverseListResult{
+        .ok = true,
+        .entries = parse_reverse_list_output(res.output),
+        .error = {},
+    };
+}
+
+bool AdbCommands::remove_tcp_reverse(
+    std::string_view serial,
+    std::uint16_t remote_port,
+    std::string& error_out) const {
+    error_out.clear();
+    const auto res = platform::run_command_capture(
+        {
+            adb_exe_.string(),
+            "-s",
+            std::string(serial),
+            "reverse",
+            "--remove",
+            "tcp:" + std::to_string(remote_port),
+        },
+        std::chrono::milliseconds{2500});
+    if (res.exit_code != 0) {
+        error_out = res.output;
+        return false;
+    }
+    return true;
 }
 
 std::optional<std::string> AdbCommands::query_device_wifi_ip(std::string_view serial) const {
