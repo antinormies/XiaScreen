@@ -2,8 +2,9 @@
 
 - [Android design review PDF](XiaScreen-Android-Review.pdf) covers the setup and session flows, reusable components, and visual foundations.
 - [Android screen concepts PDF](XiaScreen-Android-Screens.pdf) shows all eight screens at phone size for closer review.
+- [Jetpack and Android skills](jetpack-skills.md) records the selected Google guidance and how to install it in this repository.
 
-These static concepts follow the [Android design section of the validation plan](../../plans/validation-android.plan.md#android-design-for-review). The readings are illustrative. The designs are intended for a future native Jetpack Compose implementation.
+The PDFs use illustrative readings and follow the [Android design section of the validation plan](../../plans/validation-android.plan.md#android-design-for-review). The native Jetpack Compose implementation lives in the [Android app module](../../../app/).
 
 ## Regenerate the PDFs
 
