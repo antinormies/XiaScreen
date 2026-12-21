@@ -33,18 +33,26 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.text.NumberFormat
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import works.dreamteam.xiascreen.CompanionUiState
 import works.dreamteam.xiascreen.ConnectionIssue
 import works.dreamteam.xiascreen.ConnectionState
+import works.dreamteam.xiascreen.ControlChange
+import works.dreamteam.xiascreen.DisconnectError
 import works.dreamteam.xiascreen.FpsSample
 import works.dreamteam.xiascreen.R
 import works.dreamteam.xiascreen.SetupTransport
+import works.dreamteam.xiascreen.StreamControls
 import works.dreamteam.xiascreen.StreamMetrics
+import works.dreamteam.xiascreen.StreamSelection
+import works.dreamteam.xiascreen.VideoQuality
 import works.dreamteam.xiascreen.ThemePreference
+import works.dreamteam.xiascreen.WifiLink
 import works.dreamteam.xiascreen.XiaScreenAction
+import works.dreamteam.xiascreen.direct.PairedPc
 
 @RunWith(AndroidJUnit4::class)
 class XiaScreenAppTest {
@@ -55,9 +63,25 @@ class XiaScreenAppTest {
 
     private fun update(action: XiaScreenAction) {
         state = when (action) {
+            is XiaScreenAction.ChangeStream -> state.copy(controls = state.controls?.copy(selected = action.selection))
             is XiaScreenAction.SelectTheme -> state.copy(themePreference = action.theme)
             is XiaScreenAction.SelectTransport -> state.copy(setupTransport = action.transport)
-            XiaScreenAction.Retry -> state.copy(isChecking = true)
+            XiaScreenAction.Retry -> state.copy(
+                isChecking = true,
+                disconnectedByUser = false,
+                disconnectedTransport = null,
+                disconnectError = null,
+            )
+            XiaScreenAction.Disconnect -> state.copy(isDisconnecting = true, disconnectError = null)
+            is XiaScreenAction.PairWithInvitation -> state
+            XiaScreenAction.CancelPairing -> state
+            is XiaScreenAction.SelectPairedPc -> state.copy(selectedPcId = action.pcId)
+            is XiaScreenAction.ForgetPc -> state.copy(pairedPcs = state.pairedPcs.filterNot { it.pcId == action.pcId })
+            XiaScreenAction.ForgetAllPcs -> state.copy(pairedPcs = emptyList(), selectedPcId = null)
+            is XiaScreenAction.SetIncludeAudio -> state.copy(includeAudio = action.enabled)
+            is XiaScreenAction.SetUsbNetworkFallback -> state.copy(allowUsbNetworkFallback = action.enabled)
+            is XiaScreenAction.SetAdvancedAdbMode -> state.copy(advancedAdbMode = action.enabled)
+            XiaScreenAction.StopDirectShare -> state.copy(directActive = false, disconnectedByUser = true)
         }
     }
 
@@ -66,9 +90,11 @@ class XiaScreenAppTest {
         compose.setContent { XiaScreenApp(state, ::update) }
         text(R.string.usb_setup_title).assertIsDisplayed()
         action(R.string.usb_cable).assertIsSelected().assertHeightIsAtLeast(48.dp)
-        action(R.string.wifi).assertIsNotSelected().performClick()
-        text(R.string.wifi_setup_title).assertIsDisplayed()
-        text(R.string.wifi_step_switch).assertIsDisplayed()
+        text(R.string.usb_step_debug).performScrollTo().assertIsDisplayed()
+        text(R.string.wifi_step_switch).assertDoesNotExist()
+        action(R.string.wifi).performScrollTo().assertIsNotSelected().performClick()
+        text(R.string.wifi_setup_title).performScrollTo().assertIsDisplayed()
+        text(R.string.wifi_step_switch).performScrollTo().assertIsDisplayed()
         text(R.string.usb_step_debug).assertDoesNotExist()
 
         action(R.string.troubleshooting).performScrollTo().performClick()
@@ -81,7 +107,65 @@ class XiaScreenAppTest {
         text(R.string.checking_title).assertIsDisplayed()
         action(R.string.checking_busy).assertIsNotEnabled()
         pressBack()
-        text(R.string.wifi_setup_title).assertIsDisplayed()
+        text(R.string.wifi_setup_title).performScrollTo().assertIsDisplayed()
+        action(R.string.wifi).performScrollTo().assertIsSelected()
+        text(R.string.usb_step_debug).assertDoesNotExist()
+    }
+
+    @Test
+    fun explicitWifiCheckWaitsForWirelessFramesThenFollowsHandoffs() {
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent { XiaScreenApp(state, ::update) }
+        action(R.string.wifi).performClick()
+        action(R.string.check_connection).performScrollTo().performClick()
+        compose.runOnIdle { state = liveState() }
+        text(R.string.waiting_wifi).assertIsDisplayed()
+        text(R.string.wrong_usb).assertIsDisplayed()
+        text(R.string.streaming_title).assertDoesNotExist()
+        restoration.emulateSavedInstanceStateRestore()
+        text(R.string.waiting_wifi).assertIsDisplayed()
+        compose.runOnIdle {
+            state = CompanionUiState(connectionState = ConnectionState.CONNECTING, observedTransport = SetupTransport.WIFI)
+        }
+        text(R.string.waiting_title).assertIsDisplayed()
+        compose.runOnIdle { state = liveState().copy(observedTransport = SetupTransport.WIFI) }
+        text(R.string.streaming_title).assertIsDisplayed()
+        compose.runOnIdle { state = liveState() }
+        text(R.string.streaming_title).assertIsDisplayed()
+    }
+
+    @Test
+    fun explicitUsbCheckCanOpenExistingWifiStream() {
+        compose.setContent { XiaScreenApp(state, ::update) }
+        action(R.string.check_connection).performScrollTo().performClick()
+        compose.runOnIdle { state = liveState().copy(observedTransport = SetupTransport.WIFI) }
+        text(R.string.waiting_usb).assertIsDisplayed()
+        text(R.string.wrong_wifi).assertIsDisplayed()
+        action(R.string.view_current).performScrollTo().performClick()
+        text(R.string.streaming_title).assertIsDisplayed()
+    }
+
+    @Test
+    fun livePickersPreserveTheOtherSettingAndOfferOnlySupportedValues() {
+        state = liveState().copy(controls = StreamControls(
+            1080, 2436, 1920, 60, StreamSelection(VideoQuality.HD, 30),
+            listOf(VideoQuality.AUTO, VideoQuality.NATIVE, VideoQuality.HD, VideoQuality.FHD),
+            listOf(24, 30, 60, 90), ControlChange.READY,
+        ))
+        compose.setContent { XiaScreenApp(state, ::update) }
+        action(R.string.video_quality).performScrollTo().performClick()
+        text(R.string.choice_uhd).assertDoesNotExist()
+        text(R.string.choice_qhd).assertDoesNotExist()
+        val native = compose.activity.getString(R.string.choice_dimensions, resource(R.string.choice_native), 1080, 2436)
+        compose.onNodeWithText(native).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(StreamSelection(VideoQuality.NATIVE, 30), state.controls?.selected) }
+        action(R.string.frame_rate).performScrollTo().performClick()
+        compose.onNodeWithText(compose.activity.getString(R.string.choice_fps, 120)).assertDoesNotExist()
+        compose.onNodeWithText(compose.activity.getString(R.string.choice_fps, 90)).performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(StreamSelection(VideoQuality.NATIVE, 90), state.controls?.selected) }
+        compose.runOnIdle { state = state.copy(updating = true) }
+        action(R.string.video_quality).assertIsNotEnabled()
+        action(R.string.frame_rate).assertIsNotEnabled()
     }
 
     @Test
@@ -198,6 +282,54 @@ class XiaScreenAppTest {
         }
         text(R.string.recovery_wifi_title).assertIsDisplayed()
         text(R.string.recovery_usb_title).assertDoesNotExist()
+    }
+
+    @Test
+    fun streamDisconnectShowsBusyErrorAndDisconnectedReconnectGuide() {
+        state = liveState()
+        compose.setContent { XiaScreenApp(state, ::update) }
+
+        action(R.string.disconnect).performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        action(R.string.disconnecting_busy).assertIsNotEnabled()
+
+        compose.runOnIdle {
+            state = state.copy(isDisconnecting = false, disconnectError = DisconnectError.UNSUPPORTED)
+        }
+        text(R.string.disconnect_failed_title).assertIsDisplayed()
+        text(R.string.disconnect_unsupported_description).assertIsDisplayed()
+
+        compose.runOnIdle {
+            state = CompanionUiState(
+                connectionState = ConnectionState.IDLE,
+                disconnectedByUser = true,
+                disconnectedTransport = SetupTransport.WIFI,
+            )
+        }
+        text(R.string.disconnected_title).assertIsDisplayed()
+        text(R.string.reconnect_guide_title).assertIsDisplayed()
+        text(R.string.reconnect_wifi_description).assertIsDisplayed()
+        text(R.string.check_connection).assertDoesNotExist()
+        text(R.string.connection_lost_title).assertDoesNotExist()
+        action(R.string.back_to_setup).performScrollTo().performClick()
+        text(R.string.usb_setup_title).assertIsDisplayed()
+    }
+
+    @Test
+    fun wifiSetupShowsLiveWifiCardPairedPcAndManualPairingSheet() {
+        val sampleFp = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        state = CompanionUiState(
+            setupTransport = SetupTransport.WIFI,
+            liveWifi = WifiLink(frequency = 5180, generation = 6, rssi = -56, txMbps = 240),
+            pairedPcs = listOf(PairedPc("pc-1", "Linux Workstation", "192.168.1.9", 18766, sampleFp, "tok", true)),
+            selectedPcId = "pc-1",
+        )
+        compose.setContent { XiaScreenApp(state, ::update) }
+        text(R.string.wifi_quality).performScrollTo().assertIsDisplayed()
+        text(R.string.wifi_strong).assertIsDisplayed()
+        compose.onNodeWithText("Linux Workstation").performScrollTo().assertIsDisplayed()
+        action(R.string.start_sharing).performScrollTo().assertIsDisplayed()
+        action(R.string.enter_code_manually).performScrollTo().performClick()
+        text(R.string.manual_pairing_title).assertIsDisplayed()
     }
 
     @Test

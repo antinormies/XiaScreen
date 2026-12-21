@@ -1,0 +1,14 @@
+# Restore audio and add live statistics to the PC viewer
+
+[Original request](pc-audio-stats.prompt.txt) · [Viewer and bridge validation plan](validation-android.plan.md)
+
+## Scope
+
+The user is mirroring an Android phone to this laptop and reports missing sound in the PC viewer. Restore playback of the phone’s captured media audio and show measured stream and playback data at the PC. Keep microphone capture outside this change. Preserve local operation and the existing viewer and OBS routes.
+
+## Implementation
+
+1. **Trace the audio path.** Compare the bridge’s audio codec and packet counters with the audio configuration, decoder output and Web Audio state in the browser. Check default scrcpy audio forwarding, the source and format of the Opus configuration, late-join ordering, browser autoplay, mute, and behavior after reconnect. A visible browser action should start or resume sound when the browser requires a gesture. Expose distinct states for waiting for audio, output blocked, muted, playing and audio unavailable, based on observed evidence. Keep the phone video view usable if audio is unavailable. [scrcpy audio forwarding](https://github.com/Genymobile/scrcpy/blob/v5.1/doc/audio.md), [Chrome Web Audio autoplay](https://developer.chrome.com/blog/autoplay), [Opus WebCodecs registration](https://www.w3.org/TR/webcodecs-opus-codec-registration/).
+2. **Report live PC statistics.** Use the received media, stream metadata and existing bridge data to show actual resolution, frame rate, bitrate, video and audio codecs, audio activity and the viewer counts or queue data available to the PC. Label the point of measurement for each metric. Use monotonic intervals and counter deltas. Use a measured zero for a valid interval with no activity and an unavailable state before measurements or after a disconnect. Reset old readings when the session or connection changes. Label timing data according to what the viewer can measure.
+3. **Keep the OBS canvas clean.** Keep the stats and browser controls off the default `/obs` and `?clean=1` routes. Document the regular viewer’s audio gesture and any explicit clean-mode audio opt-in supported by the implementation. Verify that clean mode still renders media without a toolbar or captured stats overlay.
+4. **Verify and rebuild.** Check native code only where evidence points to the PC daemon. Build and type-check the web client and regenerate the embedded bundle. Run a deterministic synthetic H.264 and Opus stream in a local Chrome session under the regular autoplay policy. Verify a decoded and rendered video frame, decoded non-silent PCM after the Enable Audio gesture, mute and unmute, useful stats with advancing data, unavailable stats during disconnect and recovery, disabled audio, and the clean routes. Use the existing desktop build and tests to verify the embedded viewer. Keep synthetic fixtures and browser recordings in ignored build output.

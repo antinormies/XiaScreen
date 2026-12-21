@@ -1,319 +1,292 @@
-import { OpusAudioPlayer } from "./audio.js";
+import { OpusAudioPlayer, type PlaybackState } from "./audio.js";
 import {
   CODEC_AV1,
   CODEC_H264,
   CODEC_H265,
+  CODEC_OPUS,
   WS_TYPE_AUDIO,
   WS_TYPE_GEOMETRY,
   WS_TYPE_VIDEO,
   codecIdToLabel,
-  concatBytes,
-  extractAvcCodecString,
   parseGeometryPayload,
   parseMediaEnvelope,
 } from "./protocol.js";
+import { StreamStats, isBridgeState, startsStreamEpoch, type BridgeState, type StreamReading } from "./stats.js";
+import { ViewerVideo, type VideoIssue } from "./video.js";
 
 interface StatusMessage {
-  readonly type: "status";
-  readonly state: "idle" | "connecting" | "streaming" | "reconnecting";
-  readonly serial?: string;
-  readonly deviceName?: string;
-  readonly transport?: string;
-  readonly width?: number;
-  readonly height?: number;
-  readonly videoCodec?: string;
-  readonly audioCodec?: string;
-  readonly message?: string;
+  readonly type?: unknown;
+  readonly state?: unknown;
+  readonly serial?: unknown;
+  readonly transport?: unknown;
+  readonly width?: unknown;
+  readonly height?: unknown;
+  readonly videoCodec?: unknown;
+  readonly audioCodec?: unknown;
+  readonly message?: unknown;
 }
 
 const params = new URLSearchParams(window.location.search);
-const isObsClean =
-  window.location.pathname.startsWith("/obs") || params.get("clean") === "1";
-const isTransparentStandby = params.get("transparent") === "1";
+const isObsClean = window.location.pathname.startsWith("/obs") || params.get("clean") === "1";
+const showMonitor = !isObsClean || params.get("stats") === "1";
 
-const hudEl = document.getElementById("hud") as HTMLElement;
-const stageEl = document.getElementById("stage") as HTMLElement;
-const canvas = document.getElementById("screen") as HTMLCanvasElement;
-const overlayEl = document.getElementById("overlay") as HTMLElement;
-const overlayTitleEl = document.getElementById("overlay-title") as HTMLElement;
-const overlaySubEl = document.getElementById("overlay-sub") as HTMLElement;
-const statusDotEl = document.getElementById("status-dot") as HTMLElement;
-const deviceLabelEl = document.getElementById("device-label") as HTMLElement;
-const statsLabelEl = document.getElementById("stats-label") as HTMLElement;
-const unmuteBadgeEl = document.getElementById("unmute-badge") as HTMLButtonElement;
-const muteBtnEl = document.getElementById("btn-mute") as HTMLButtonElement;
-const wifiBtnEl = document.getElementById("btn-wifi") as HTMLButtonElement;
-const screenOffBtnEl = document.getElementById("btn-screen-off") as HTMLButtonElement;
-const backBtnEl = document.getElementById("btn-back") as HTMLButtonElement;
-const homeBtnEl = document.getElementById("btn-home") as HTMLButtonElement;
-const rotateBtnEl = document.getElementById("btn-rotate") as HTMLButtonElement;
+function element<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`Missing viewer element: ${id}`);
+  return node as T;
+}
 
-if (isObsClean) {
-  document.body.classList.add("obs-clean");
-}
-if (isTransparentStandby) {
-  document.body.classList.add("transparent-standby");
-}
+const hud = element("hud");
+const canvas = element<HTMLCanvasElement>("screen");
+const overlay = element("overlay");
+const overlayTitle = element("overlay-title");
+const overlaySubtitle = element("overlay-sub");
+const statusDot = element("status-dot");
+const connectionStatus = element("connection-status");
+const connectionNotice = element("connection-notice");
+const monitor = element("monitor");
+const monitorState = element("monitor-state");
+const statsPanel = element("stats-panel");
+const statsBtn = element<HTMLButtonElement>("btn-stats");
+const enableAudioBtn = element<HTMLButtonElement>("enable-audio");
+const muteBtn = element<HTMLButtonElement>("btn-mute");
+const resolutionValue = element("stats-resolution");
+const fpsValue = element("stats-fps");
+const bitrateValue = element("stats-bitrate");
+const connectionValue = element("stats-connection");
+const audioValue = element("stats-audio");
+const pairBtnEl = element<HTMLButtonElement>("btn-pair");
+const screenOffBtnEl = element<HTMLButtonElement>("btn-screen-off");
+const backBtnEl = element<HTMLButtonElement>("btn-back");
+const homeBtnEl = element<HTMLButtonElement>("btn-home");
+const rotateBtnEl = element<HTMLButtonElement>("btn-rotate");
+
+hud.hidden = isObsClean;
+monitor.hidden = !showMonitor;
+document.body.classList.toggle("obs-clean", isObsClean);
+document.body.classList.toggle("transparent-standby", params.get("transparent") === "1");
 
 const ctx2d = canvas.getContext("2d", { alpha: false, desynchronized: true });
-
+const statWindow = new StreamStats(performance.now());
+const audioPlayer = new OpusAudioPlayer(renderAudio);
 let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
 let reconnectDelayMs = 250;
-
-let videoDecoder: VideoDecoder | null = null;
-let videoConfigured = false;
-let awaitingKeyframe = true;
-let cachedVideoConfig: Uint8Array | null = null;
-let currentVideoCodecId = CODEC_H264;
-let currentAudioCodecId = 0;
-let videoWidth = 1920;
-let videoHeight = 1080;
+let bridgeState: BridgeState | null = null;
+let videoIssue: VideoIssue | null = null;
+let sourceSerial = "";
+let transport = "";
+let videoCodec = 0;
+let videoWidth = 0;
+let videoHeight = 0;
+let audioTrack: "opus" | "disabled" | null = null;
+let hasDrawn = false;
 let screenPowerOn = true;
-
-let framesRenderedInWindow = 0;
-let bytesReceivedInWindow = 0;
-let lastStatsTickMs = performance.now();
-let latestFps = 0;
-let latestMbps = 0;
-let latestTransitMs = 0;
 let pointerDown = false;
 
-const audioPlayer = new OpusAudioPlayer(() => {
-  if (!isObsClean) {
-    unmuteBadgeEl.hidden = false;
-  }
-});
+const unknownReading: StreamReading = { resolution: null, displayedFps: null, incomingMbps: null };
+const video = new ViewerVideo(drawFrame, (issue) => {
+  videoIssue = issue;
+  renderConnectionState();
+}, () => sendJson({ type: "request_reset_video" }));
 
-async function probeHardwareCodecs(): Promise<{ hwHevc: boolean; hwAvc: boolean }> {
-  if (typeof VideoDecoder === "undefined" || !VideoDecoder.isConfigSupported) {
-    return { hwHevc: false, hwAvc: false };
-  }
-  const probe = async (codec: string): Promise<boolean> => {
-    try {
-      const res = await VideoDecoder.isConfigSupported({
-        codec,
-        codedWidth: 1920,
-        codedHeight: 1080,
-        hardwareAcceleration: "prefer-hardware",
-        optimizeForLatency: true,
-      });
-      return Boolean(res.supported);
-    } catch {
-      return false;
-    }
-  };
-  const [hwHevc, hwAvc] = await Promise.all([
-    probe("hev1.1.6.L120.90"),
-    probe("avc1.64002a"),
-  ]);
-  return { hwHevc, hwAvc };
-}
-
-function setOverlay(visible: boolean, title: string, subtitle: string): void {
-  overlayEl.hidden = !visible;
-  overlayTitleEl.textContent = title;
-  overlaySubEl.textContent = subtitle;
-}
-
-function setStatusDot(state: string): void {
-  statusDotEl.dataset.state = state;
-}
-
-function resetVideoDecoder(): void {
-  videoConfigured = false;
-  awaitingKeyframe = true;
-  if (videoDecoder) {
-    try {
-      if (videoDecoder.state !== "closed") {
-        videoDecoder.close();
-      }
-    } catch {
-      // ignore
-    }
-    videoDecoder = null;
-  }
-}
-
-function configureVideoDecoder(codecId: number, configBytes: Uint8Array | null): void {
-  if (typeof VideoDecoder === "undefined") {
-    setOverlay(true, "WebCodecs Unavailable", "Use Chrome, Edge, or OBS Browser Source (CEF 103+).");
+function drawFrame(frame: VideoFrame): void {
+  if (!ctx2d) {
+    videoIssue = "unavailable";
+    renderConnectionState();
     return;
   }
-
-  resetVideoDecoder();
-
-  let codecString = "avc1.64002a";
-  if (codecId === CODEC_H265) {
-    codecString = "hev1.1.6.L120.90";
-  } else if (codecId === CODEC_AV1) {
-    codecString = "av01.0.08M.08";
-  } else if (configBytes) {
-    codecString = extractAvcCodecString(configBytes);
+  if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+    canvas.width = frame.displayWidth;
+    canvas.height = frame.displayHeight;
   }
-
-  videoDecoder = new VideoDecoder({
-    output: (frame: VideoFrame) => {
-      try {
-        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-          canvas.width = frame.displayWidth;
-          canvas.height = frame.displayHeight;
-          videoWidth = frame.displayWidth;
-          videoHeight = frame.displayHeight;
-        }
-        ctx2d?.drawImage(frame, 0, 0, canvas.width, canvas.height);
-        framesRenderedInWindow++;
-        if (!overlayEl.hidden) {
-          overlayEl.hidden = true;
-        }
-      } finally {
-        frame.close();
-      }
-    },
-    error: () => {
-      videoConfigured = false;
-      awaitingKeyframe = true;
-      sendJson({ type: "request_reset_video" });
-    },
-  });
-
   try {
-    videoDecoder.configure({
-      codec: codecString,
-      codedWidth: videoWidth,
-      codedHeight: videoHeight,
-      hardwareAcceleration: "prefer-hardware",
-      optimizeForLatency: true,
-    });
-    videoConfigured = true;
-    awaitingKeyframe = true;
+    ctx2d.drawImage(frame, 0, 0, canvas.width, canvas.height);
   } catch {
-    videoConfigured = false;
+    return;
+  }
+  if (showMonitor) statWindow.recordDraw(canvas.width, canvas.height);
+  if (!hasDrawn || videoIssue) {
+    hasDrawn = true;
+    videoIssue = null;
+    renderConnectionState();
   }
 }
 
-function handleVideoPacket(
-  isConfig: boolean,
-  isKeyframe: boolean,
-  ptsUs: number,
-  payload: Uint8Array,
-): void {
-  if (isConfig) {
-    cachedVideoConfig = new Uint8Array(payload);
-    configureVideoDecoder(currentVideoCodecId, cachedVideoConfig);
-    return;
+function renderConnectionState(): void {
+  let caption = "Waiting for phone";
+  let title = "XiaScreen Listening";
+  let subtitle = "Open Pair Phone (/pair) to scan the QR code or connect via USB — no Developer options required.";
+  if (videoIssue) {
+    caption = "Video unavailable";
+    title = "Video unavailable";
+    subtitle = videoIssue === "unsupported"
+      ? "This browser cannot decode the stream's video format."
+      : videoIssue === "decode-error"
+        ? "The video decoder stopped. Reload the viewer to retry."
+        : "Open this viewer in a browser with WebCodecs and Canvas support.";
+  } else if (hasDrawn) {
+    caption = "Live";
+  } else if (bridgeState === "reconnecting") {
+    caption = "Reconnecting";
+    title = "Reconnecting";
+    subtitle = "Waiting for the stream to recover.";
+  } else if (bridgeState === "connecting" || bridgeState === "streaming") {
+    caption = "Waiting for video";
+    title = "Connecting";
+    subtitle = "Waiting for the first displayable frame.";
   }
 
-  if (!videoConfigured || !videoDecoder || videoDecoder.state !== "configured") {
-    configureVideoDecoder(currentVideoCodecId, cachedVideoConfig);
+  if (caption !== connectionStatus.textContent) {
+    connectionStatus.textContent = caption;
+    monitorState.textContent = caption;
   }
-  if (!videoDecoder || videoDecoder.state !== "configured") {
-    return;
-  }
+  statusDot.dataset.state = videoIssue ? "error" : hasDrawn ? "streaming" : bridgeState ?? "idle";
+  overlay.hidden = hasDrawn && !videoIssue;
+  overlayTitle.textContent = title;
+  overlaySubtitle.textContent = subtitle;
+}
 
-  if (awaitingKeyframe && !isKeyframe) {
-    return;
-  }
+function renderReading(reading: StreamReading): void {
+  if (!showMonitor) return;
+  const { resolution, displayedFps, incomingMbps } = reading;
+  resolutionValue.textContent = resolution ? `${resolution.width} × ${resolution.height}` : "—";
+  fpsValue.textContent = displayedFps === null ? "—" : displayedFps.toFixed(1);
+  bitrateValue.textContent = incomingMbps === null ? "—" : `${incomingMbps.toFixed(2)} Mbps`;
+  const connection = transport === "usb" ? "USB" : transport === "wifi" ? "Wi-Fi" : "";
+  const codec = videoCodec ? codecIdToLabel(videoCodec) : "";
+  connectionValue.textContent = [connection, codec].filter(Boolean).join(" · ") || "—";
+  renderAudio();
+}
 
-  // Keep glass-to-glass latency bounded: drop non-keyframe delta packets if decoder queue backs up
-  if (!isKeyframe && videoDecoder.decodeQueueSize > 2) {
-    return;
-  }
+const audioLabels: Record<PlaybackState, string> = {
+  waiting: "Waiting",
+  disabled: "Disabled",
+  blocked: "Enable audio",
+  muted: "Muted",
+  playing: "Playing",
+  quiet: "Quiet",
+  unavailable: "Unavailable",
+};
 
-  let data = payload;
-  if (isKeyframe && cachedVideoConfig) {
-    data = concatBytes(cachedVideoConfig, payload);
+function renderAudio(): void {
+  if (!showMonitor) return;
+  const state = !audioTrack ? "waiting" : audioPlayer.state(performance.now());
+  audioValue.textContent = audioTrack === "opus" ? `Opus · ${audioLabels[state]}` : audioLabels[state];
+  enableAudioBtn.hidden = state !== "blocked";
+  muteBtn.hidden = !audioTrack || state === "disabled" || state === "blocked" || state === "unavailable";
+  if (!muteBtn.hidden) {
+    const muted = audioPlayer.isMuted();
+    muteBtn.textContent = muted ? "Unmute" : "Mute";
   }
+}
 
-  try {
-    videoDecoder.decode(
-      new EncodedVideoChunk({
-        type: isKeyframe ? "key" : "delta",
-        timestamp: ptsUs,
-        data,
-      }),
-    );
-    if (isKeyframe) {
-      awaitingKeyframe = false;
-    }
-  } catch {
-    awaitingKeyframe = true;
-  }
+function resetMedia(): void {
+  video.reset();
+  audioTrack = null;
+  audioPlayer.reset();
+  statWindow.reset(performance.now());
+  hasDrawn = false;
+  videoIssue = null;
+  videoCodec = 0;
+  transport = "";
+  videoWidth = 0;
+  videoHeight = 0;
+  pointerDown = false;
+  ctx2d?.clearRect(0, 0, canvas.width, canvas.height);
+  connectionNotice.hidden = true;
+}
+
+function updateVideoFormat(width: number, height: number, codec: number): void {
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) ||
+      width <= 0 || height <= 0 || !codec) return;
+  if (!video.updateFormat(width, height, codec)) return;
+  videoWidth = width;
+  videoHeight = height;
+  videoCodec = codec;
+  hasDrawn = false;
+  videoIssue = null;
+  statWindow.reset(performance.now());
+  renderReading(unknownReading);
+  renderConnectionState();
+}
+
+function updateAudioTrack(track: "opus" | "disabled"): void {
+  if (track === audioTrack) return;
+  audioTrack = track;
+  audioPlayer.setDisabled(track === "disabled");
+  renderAudio();
 }
 
 function handleBinaryMessage(buffer: ArrayBuffer): void {
-  bytesReceivedInWindow += buffer.byteLength;
-  const env = parseMediaEnvelope(buffer);
-  if (!env) {
-    return;
-  }
+  if (bridgeState === "idle" || bridgeState === "reconnecting") return;
+  const packet = parseMediaEnvelope(buffer);
+  if (!packet) return;
 
-  if (env.type === WS_TYPE_GEOMETRY) {
-    const geo = parseGeometryPayload(env.payload, env.flags);
-    if (geo) {
-      videoWidth = geo.width || videoWidth;
-      videoHeight = geo.height || videoHeight;
-      currentVideoCodecId = geo.videoCodec || currentVideoCodecId;
-      currentAudioCodecId = geo.audioCodec;
-      if (canvas.width !== videoWidth || canvas.height !== videoHeight) {
-        canvas.width = videoWidth;
-        canvas.height = videoHeight;
-      }
-      cachedVideoConfig = null;
-      resetVideoDecoder();
-    }
-    return;
-  }
-
-  if (env.type === WS_TYPE_VIDEO) {
-    const nowUs = Date.now() * 1000;
-    if (env.captureWallUs > 0 && nowUs >= env.captureWallUs) {
-      latestTransitMs = Math.min(999, (nowUs - env.captureWallUs) / 1000);
-    }
-    handleVideoPacket(env.isConfig, env.isKeyframe, env.ptsUs, env.payload);
-    return;
-  }
-
-  if (env.type === WS_TYPE_AUDIO) {
-    if (env.isConfig) {
-      audioPlayer.configure(env.payload);
+  if (packet.type === WS_TYPE_GEOMETRY) {
+    const geometry = parseGeometryPayload(packet.payload, packet.flags);
+    if (!geometry) return;
+    updateVideoFormat(geometry.width, geometry.height, geometry.videoCodec);
+    if (geometry.audioCodec === CODEC_OPUS) updateAudioTrack("opus");
+  } else if (packet.type === WS_TYPE_VIDEO) {
+    if (packet.isConfig) {
+      video.configure(packet.payload);
     } else {
-      audioPlayer.decodePacket(env.payload, env.ptsUs);
+      if (showMonitor) statWindow.recordVideoBytes(packet.payload.byteLength);
+      video.receive(packet.payload, packet.ptsUs, packet.isKeyframe);
+    }
+  } else if (packet.type === WS_TYPE_AUDIO) {
+    if (packet.isConfig) {
+      updateAudioTrack("opus");
+      audioPlayer.configure(packet.payload);
+    } else {
+      audioPlayer.decodePacket(packet.payload, packet.ptsUs);
     }
   }
 }
 
-function handleStatusMessage(msg: StatusMessage): void {
-  setStatusDot(msg.state);
-  const name = msg.deviceName || msg.serial || "Waiting for phone";
-  const transport = msg.transport ? ` · ${msg.transport.toUpperCase()}` : "";
-  deviceLabelEl.textContent = `${name}${transport}`;
+function videoCodecFromStatus(codec: unknown): number {
+  if (codec === "h264") return CODEC_H264;
+  if (codec === "h265") return CODEC_H265;
+  if (codec === "av1") return CODEC_AV1;
+  return 0;
+}
 
-  if (msg.state === "idle") {
-    resetVideoDecoder();
-    audioPlayer.reset();
-    setOverlay(
-      true,
-      "XiaScreen Listening",
-      msg.message || "Plug in your Android phone via USB — video & audio start automatically.",
-    );
-  } else if (msg.state === "connecting") {
-    setOverlay(true, "Connecting Phone...", msg.message || `Starting 1080p60 stream on ${name}`);
-  } else if (msg.state === "reconnecting") {
-    resetVideoDecoder();
-    setOverlay(true, "Reconnecting...", msg.message || "Holding OBS source alive while link recovers...");
-  } else if (msg.state === "streaming") {
-    if (msg.width && msg.height) {
-      videoWidth = msg.width;
-      videoHeight = msg.height;
+function handleStatusMessage(message: StatusMessage): void {
+  if (message.type !== "status" || !isBridgeState(message.state)) return;
+  const next = message.state;
+  const serial = typeof message.serial === "string" ? message.serial : "";
+  const link = message.transport === "usb" || message.transport === "wifi" ? message.transport : "";
+  const changedSource = Boolean((sourceSerial && serial && sourceSerial !== serial) ||
+    (transport && link && transport !== link));
+  const reset = startsStreamEpoch(bridgeState, next, changedSource);
+  if (reset) resetMedia();
+  bridgeState = next;
+  sourceSerial = serial;
+  transport = next === "idle" || next === "reconnecting" ? "" : link || transport;
+
+  if (next === "connecting" || next === "streaming") {
+    if (!videoWidth && typeof message.width === "number" && typeof message.height === "number") {
+      updateVideoFormat(message.width, message.height, videoCodecFromStatus(message.videoCodec));
+    }
+    if (message.audioCodec === "opus" || message.audioCodec === "disabled") {
+      updateAudioTrack(message.audioCodec);
     }
   }
+
+  if (typeof message.message === "string" && message.message.startsWith("Wi-Fi ready")) {
+    connectionNotice.textContent = "Wi-Fi ready. You can unplug USB.";
+    connectionNotice.hidden = false;
+  } else if (typeof message.message === "string" && message.message.startsWith("Wi-Fi switch failed")) {
+    connectionNotice.textContent = "Wi-Fi handoff failed. Check the network and retry.";
+    connectionNotice.hidden = false;
+  }
+  if (reset) renderReading(unknownReading);
+  renderConnectionState();
 }
 
 function sendJson(obj: Record<string, unknown>): void {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(obj));
-  }
+  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
 }
 
 function connectWebSocket(): void {
@@ -323,53 +296,78 @@ function connectWebSocket(): void {
   }
 
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const url = `${proto}//${window.location.host}/ws`;
-  const socket = new WebSocket(url);
+  const socket = new WebSocket(`${proto}//${window.location.host}/ws`);
   socket.binaryType = "arraybuffer";
   ws = socket;
 
-  socket.addEventListener("open", async () => {
-    reconnectDelayMs = 250;
-    const caps = await probeHardwareCodecs();
-    sendJson({
-      type: "hello",
-      mode: isObsClean ? "obs" : "viewer",
-      hwHevc: caps.hwHevc,
-      hwAvc: caps.hwAvc,
-    });
+  socket.addEventListener("open", () => {
+    if (ws === socket) reconnectDelayMs = 250;
+    // The bridge sends cached headers on join and requests a fresh keyframe itself.
   });
 
-  socket.addEventListener("message", (event: MessageEvent) => {
+  socket.addEventListener("message", (event: MessageEvent<unknown>) => {
+    if (ws !== socket) return;
     if (event.data instanceof ArrayBuffer) {
       handleBinaryMessage(event.data);
-      return;
-    }
-    if (typeof event.data === "string") {
+    } else if (typeof event.data === "string") {
       try {
-        const parsed = JSON.parse(event.data) as StatusMessage;
-        if (parsed.type === "status") {
-          handleStatusMessage(parsed);
-        }
+        const message: unknown = JSON.parse(event.data);
+        if (message && typeof message === "object") handleStatusMessage(message);
       } catch {
-        // ignore malformed text frame
+        // Ignore malformed status messages.
       }
     }
   });
 
   socket.addEventListener("close", () => {
-    setStatusDot("reconnecting");
-    resetVideoDecoder();
-    audioPlayer.reset();
-    setOverlay(true, "Waiting for XiaScreen PC Bridge...", "Auto-reconnecting without page refresh...");
+    if (ws !== socket) return;
+    ws = null;
+    resetMedia();
+    bridgeState = "reconnecting";
+    transport = "";
+    sourceSerial = "";
+    renderReading(unknownReading);
+    renderConnectionState();
     reconnectTimer = window.setTimeout(() => {
       reconnectDelayMs = Math.min(1200, Math.round(reconnectDelayMs * 1.5));
+      // Permit the fresh socket's first metadata while it bootstraps.
+      bridgeState = null;
       connectWebSocket();
     }, reconnectDelayMs);
   });
 
-  socket.addEventListener("error", () => {
-    socket.close();
+  socket.addEventListener("error", () => socket.close());
+}
+
+if (showMonitor) {
+  let statsVisible = params.get("stats") !== "0";
+  const updateStatsVisibility = (): void => {
+    statsPanel.hidden = !statsVisible;
+    statsBtn.setAttribute("aria-expanded", String(statsVisible));
+    statsBtn.textContent = statsVisible ? "Hide stats" : "Show stats";
+  };
+  updateStatsVisibility();
+  statsBtn.addEventListener("click", () => {
+    statsVisible = !statsVisible;
+    updateStatsVisibility();
   });
+
+  enableAudioBtn.addEventListener("click", () => {
+    // Resume within the browser's user activation, without toggling mute.
+    void audioPlayer.resumeFromGesture();
+  });
+  muteBtn.addEventListener("click", () => {
+    if (audioPlayer.isMuted()) {
+      audioPlayer.setMuted(false);
+      void audioPlayer.resumeFromGesture();
+    } else if (audioPlayer.state(performance.now()) === "blocked") {
+      void audioPlayer.resumeFromGesture();
+    } else {
+      audioPlayer.setMuted(true);
+    }
+  });
+
+  window.setInterval(() => renderReading(statWindow.sample(performance.now())), 1000);
 }
 
 function canvasPointerCoords(e: PointerEvent | WheelEvent): { x: number; y: number } | null {
@@ -390,9 +388,6 @@ function canvasPointerCoords(e: PointerEvent | WheelEvent): { x: number; y: numb
 
 if (!isObsClean) {
   canvas.addEventListener("pointerdown", (e: PointerEvent) => {
-    void audioPlayer.resumeFromGesture().then((ok) => {
-      if (ok) unmuteBadgeEl.hidden = true;
-    });
     const pt = canvasPointerCoords(e);
     if (!pt) return;
     pointerDown = true;
@@ -456,23 +451,8 @@ if (!isObsClean) {
     { passive: false },
   );
 
-  unmuteBadgeEl.addEventListener("click", async () => {
-    const ok = await audioPlayer.resumeFromGesture();
-    if (ok) {
-      unmuteBadgeEl.hidden = true;
-    }
-  });
-
-  muteBtnEl.addEventListener("click", async () => {
-    await audioPlayer.resumeFromGesture();
-    unmuteBadgeEl.hidden = true;
-    const nextMuted = !audioPlayer.isMuted();
-    audioPlayer.setMuted(nextMuted);
-    muteBtnEl.textContent = nextMuted ? "Unmute" : "Mute";
-  });
-
-  wifiBtnEl.addEventListener("click", () => {
-    sendJson({ type: "switch_wifi" });
+  pairBtnEl.addEventListener("click", () => {
+    window.open("/pair", "_blank", "noopener");
   });
 
   screenOffBtnEl.addEventListener("click", () => {
@@ -486,30 +466,5 @@ if (!isObsClean) {
   rotateBtnEl.addEventListener("click", () => sendJson({ type: "rotate" }));
 }
 
-window.setInterval(() => {
-  const now = performance.now();
-  const dtSec = Math.max(0.001, (now - lastStatsTickMs) / 1000);
-  latestFps = framesRenderedInWindow / dtSec;
-  latestMbps = (bytesReceivedInWindow * 8) / (dtSec * 1_000_000);
-  framesRenderedInWindow = 0;
-  bytesReceivedInWindow = 0;
-  lastStatsTickMs = now;
-
-  if (!isObsClean) {
-    const vCodec = codecIdToLabel(currentVideoCodecId);
-    const aCodec = codecIdToLabel(currentAudioCodecId);
-    const q = videoDecoder ? videoDecoder.decodeQueueSize : 0;
-    statsLabelEl.textContent =
-      `${videoWidth}x${videoHeight} · ${latestFps.toFixed(1)} fps · ${latestMbps.toFixed(1)} Mbps · ` +
-      `${vCodec}/${aCodec} · bridge ${latestTransitMs.toFixed(1)} ms (q=${q})`;
-  }
-}, 1000);
-
-// Keep stage clean if user opens OBS URL directly
-if (isObsClean) {
-  hudEl.hidden = true;
-  unmuteBadgeEl.hidden = true;
-  stageEl.style.height = "100vh";
-}
-
+renderConnectionState();
 connectWebSocket();

@@ -202,6 +202,20 @@ TEST(CompanionStatusTest, SerializesExactContractKeysWithoutSensitiveFields) {
     EXPECT_EQ(parsed->int_fields.at("clients"), 2ULL);
 }
 
+TEST(CompanionStatusTest, OptionalControlsReportSourceAndPresetIndependentlyOfActualSize) {
+    CompanionStatusSnapshot snapshot;
+    snapshot.width = 720;
+    snapshot.height = 1624;
+    snapshot.controls = ControlStatus{
+        session::StreamControls({1080, 2436, {144}}, false, {}), {"720", 90}, 1920, 60, "applying"};
+    const std::string json = serialize_companion_status_json(snapshot);
+    EXPECT_NE(json.find(R"("width":720,"height":1624)"), std::string::npos);
+    EXPECT_NE(json.find(R"("controls":{"sourceWidth":1080,"sourceHeight":2436,"autoSize":1920,"autoFps":60,)"),
+              std::string::npos);
+    EXPECT_TRUE(json.ends_with(R"("quality":"720","fps":90,"change":"applying",)"
+                               R"("qualities":["auto","native","360","480","720","1080"],"rates":[24,30,60,90,120,144]}})"));
+}
+
 TEST(CompanionStatusTest, SessionIdsAreOpaqueUniqueAndLowercaseHex) {
     std::set<std::string> seen;
     for (int i = 0; i < 64; ++i) {
@@ -243,6 +257,12 @@ TEST(CompanionStatusTest, NeverReportsStreamingBeforeVideoFramesArrive) {
         1U);
     EXPECT_EQ(after_first_frame.state, watchdog::SessionState::Streaming);
     EXPECT_EQ(after_first_frame.video_frames, 1U);
+}
+
+TEST(CompanionStatusTest, WirelessDebuggingServiceNamesReportWifi) {
+    EXPECT_EQ(transport_for_serial("adb-ABC-123._adb-tls-connect._tcp"), "wifi");
+    EXPECT_EQ(transport_for_serial("adb-ABC-123._adb-tls-connect._tcp.local."), "wifi");
+    EXPECT_EQ(transport_for_serial("adb-ABC-123"), "usb");
 }
 
 TEST(CompanionStatusTest, CoversIdleReconnectingWifiTransportAndDisabledAudio) {

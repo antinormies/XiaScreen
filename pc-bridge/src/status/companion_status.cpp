@@ -1,4 +1,5 @@
 #include "status/companion_status.hpp"
+#include "adb/adb_client.hpp"
 
 #include <array>
 #include <atomic>
@@ -71,7 +72,7 @@ std::string_view transport_for_serial(std::string_view serial) noexcept {
     if (serial.empty()) {
         return "";
     }
-    return serial.find(':') != std::string_view::npos ? "wifi" : "usb";
+    return adb::is_wireless_serial(serial) ? "wifi" : "usb";
 }
 
 std::string_view codec_to_status_string(std::optional<protocol::CodecId> codec) noexcept {
@@ -194,7 +195,37 @@ std::string serialize_companion_status_json(const CompanionStatusSnapshot& snaps
     json.append(escape_json_string(snapshot.video_codec));
     json.append(R"(","audioCodec":")");
     json.append(escape_json_string(snapshot.audio_codec));
-    json.append(R"("})");
+    json.push_back('"');
+    if (snapshot.controls) {
+        const auto& c = *snapshot.controls;
+        const auto& display = c.capabilities.display();
+        json.append(R"(,"controls":{"sourceWidth":)");
+        append_uint(json, display.width);
+        json.append(R"(,"sourceHeight":)");
+        append_uint(json, display.height);
+        json.append(R"(,"autoSize":)");
+        append_uint(json, c.auto_size);
+        json.append(R"(,"autoFps":)");
+        append_uint(json, c.auto_fps);
+        json.append(R"(,"quality":")").append(escape_json_string(c.selected.quality));
+        json.append(R"(","fps":)");
+        append_uint(json, c.selected.fps);
+        json.append(R"(,"change":")").append(escape_json_string(c.change));
+        json.append(R"(","qualities":[)");
+        for (const auto& choice : c.capabilities.qualities()) {
+            if (json.back() != '[') json.push_back(',');
+            json.push_back('"');
+            json.append(escape_json_string(choice));
+            json.push_back('"');
+        }
+        json.append(R"(],"rates":[)");
+        for (const auto rate : c.capabilities.rates()) {
+            if (json.back() != '[') json.push_back(',');
+            append_uint(json, rate);
+        }
+        json.append("]}");
+    }
+    json.push_back('}');
     return json;
 }
 

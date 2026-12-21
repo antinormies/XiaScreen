@@ -366,15 +366,16 @@ internal fun SettingRow(
     modifier: Modifier = Modifier,
     description: String? = null,
     selected: Boolean? = null,
+    enabled: Boolean = true,
 ) {
     val colors = LocalXiaColors.current
     val interaction = remember { MutableInteractionSource() }
     val focused by interaction.collectIsFocusedAsState()
     val interactionModifier = if (selected != null) {
-        Modifier.selectable(selected = selected, role = Role.RadioButton, onClick = onClick,
+        Modifier.selectable(enabled = enabled, selected = selected, role = Role.RadioButton, onClick = onClick,
             interactionSource = interaction, indication = androidx.compose.material3.ripple())
     } else {
-        Modifier.clickable(role = Role.Button, onClick = onClick,
+        Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick,
             interactionSource = interaction, indication = androidx.compose.material3.ripple())
     }
     Row(

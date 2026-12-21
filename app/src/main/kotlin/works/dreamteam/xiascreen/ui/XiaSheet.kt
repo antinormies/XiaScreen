@@ -86,8 +86,11 @@ private val troubleshootingSteps = listOf(
     SetupStep(R.string.troubleshooting_debug_title, R.string.troubleshooting_debug_detail),
     SetupStep(R.string.troubleshooting_pc_title, R.string.troubleshooting_pc_detail),
 )
-private val troubleshootingWifiSteps = troubleshootingSteps +
-    SetupStep(R.string.troubleshooting_wifi_title, R.string.troubleshooting_wifi_detail)
+private val troubleshootingWifiSteps = listOf(
+    SetupStep(R.string.wifi_step_network, R.string.wifi_step_network_detail),
+    SetupStep(R.string.wifi_step_pair, R.string.wifi_step_pair_detail),
+    SetupStep(R.string.troubleshooting_wifi_title, R.string.troubleshooting_wifi_detail),
+)
 
 @Composable
 internal fun TroubleshootingSheet(

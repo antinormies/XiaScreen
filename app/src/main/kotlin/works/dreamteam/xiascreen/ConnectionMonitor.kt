@@ -7,6 +7,15 @@ internal class ConnectionMonitor {
     private var previousFrames: FrameCount? = null
     private var fpsHistory = emptyList<FpsSample>()
 
+    var currentSessionId: String? = null
+        private set
+
+    fun reset() {
+        wasConnected = false
+        currentSessionId = null
+        resetSamples()
+    }
+
     fun update(read: StatusRead, millis: Long): CompanionUiState = when (read) {
         is StatusRead.Received -> {
             val status = read.status
@@ -16,6 +25,7 @@ internal class ConnectionMonitor {
                 status.state
             }
             wasConnected = state != ConnectionState.IDLE
+            currentSessionId = if (state == ConnectionState.STREAMING) status.sessionId else null
             val metrics = if (state == ConnectionState.STREAMING) {
                 streamMetrics(status, millis)
             } else {
@@ -26,9 +36,13 @@ internal class ConnectionMonitor {
                 connectionState = state,
                 observedTransport = status.transport,
                 metrics = metrics,
+                controls = status.controls.takeIf { state == ConnectionState.STREAMING },
+                updating = status.controls?.change == ControlChange.APPLYING,
+                updateFailed = status.controls?.change == ControlChange.RESTORED,
             )
         }
         is StatusRead.Failed -> {
+            currentSessionId = null
             resetSamples()
             val state = when {
                 read.issue == ConnectionIssue.INVALID_RESPONSE -> ConnectionState.ERROR

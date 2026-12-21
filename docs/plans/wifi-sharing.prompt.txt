@@ -1,0 +1,1 @@
+pretty good for me. make sure to add status about the wifi quality, wifi version, and several available stream quality when in poor wifi. for example the 2k 60fps cannot be select when in 4G wifi and need 5G wifi

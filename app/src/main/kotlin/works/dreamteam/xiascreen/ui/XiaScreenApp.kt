@@ -54,8 +54,8 @@ import works.dreamteam.xiascreen.R
 import works.dreamteam.xiascreen.SetupTransport
 import works.dreamteam.xiascreen.XiaScreenAction
 
-private enum class CompanionScreen { SETUP, CHECKING, RECOVERY, STREAM, SETTINGS }
-private enum class CompanionSheet { DIAGNOSTICS, TROUBLESHOOTING }
+private enum class CompanionScreen { SETUP, CHECKING, RECOVERY, DISCONNECTED, STREAM, SETTINGS }
+private enum class CompanionSheet { DIAGNOSTICS, TROUBLESHOOTING, MANUAL_PAIRING }
 private enum class FocusTarget { APP_BAR_SETTINGS, CONNECTION_SETTINGS, DIAGNOSTICS, TROUBLESHOOTING }
 
 @Composable
@@ -63,6 +63,10 @@ fun XiaScreenApp(
     state: CompanionUiState,
     onAction: (XiaScreenAction) -> Unit,
     modifier: Modifier = Modifier,
+    onStartSharing: () -> Unit = {},
+    onScanQr: () -> Unit = {},
+    onRequestLocalNetworkPermission: () -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
 ) {
     XiaTheme(state.themePreference) {
         val colors = LocalXiaColors.current
@@ -72,7 +76,8 @@ fun XiaScreenApp(
         var sheet by rememberSaveable { mutableStateOf<CompanionSheet?>(null) }
         var settingsOrigin by rememberSaveable { mutableStateOf(FocusTarget.APP_BAR_SETTINGS) }
         var showSetup by rememberSaveable { mutableStateOf(false) }
-        var checkRequested by rememberSaveable { mutableStateOf(false) }
+        var requestedMethod by rememberSaveable { mutableStateOf<SetupTransport?>(null) }
+        val checkRequested = requestedMethod != null
         var seenConnection by rememberSaveable { mutableStateOf(false) }
         var lastObservedTransport by rememberSaveable { mutableStateOf<SetupTransport?>(null) }
 
@@ -85,6 +90,8 @@ fun XiaScreenApp(
         var restoreFocus by remember { mutableStateOf<FocusTarget?>(null) }
 
         val connected = state.connectionState == ConnectionState.STREAMING
+        val wrongMethod = checkRequested && state.observedTransport != requestedMethod
+        val recoveryMethod = requestedMethod ?: lastObservedTransport ?: state.setupTransport
         val bridgeResponding = state.connectionState == ConnectionState.IDLE ||
             state.connectionState == ConnectionState.CONNECTING ||
             (state.connectionState == ConnectionState.RECONNECTING && state.issue == null)
@@ -94,13 +101,14 @@ fun XiaScreenApp(
         SideEffect {
             if (connected || bridgeResponding) seenConnection = true
             if (state.observedTransport != null) lastObservedTransport = state.observedTransport
-            if (connected && !showSetup && !state.isChecking) checkRequested = false
+            if (connected && !wrongMethod && !state.isChecking) requestedMethod = null
         }
         val screen = when {
             settingsOpen -> CompanionScreen.SETTINGS
             showSetup -> CompanionScreen.SETUP
-            state.isChecking || awaitingFirstStatus -> CompanionScreen.CHECKING
+            state.isChecking || awaitingFirstStatus || (connected && wrongMethod) -> CompanionScreen.CHECKING
             connected -> CompanionScreen.STREAM
+            state.disconnectedByUser -> CompanionScreen.DISCONNECTED
             bridgeResponding -> CompanionScreen.CHECKING
             checkRequested || believesConnectionLost || state.connectionState == ConnectionState.ERROR ->
                 CompanionScreen.RECOVERY
@@ -110,12 +118,12 @@ fun XiaScreenApp(
         fun enterSetup() {
             settingsOpen = false
             showSetup = true
-            checkRequested = false
+            requestedMethod = null
         }
-        fun requestCheck() {
+        fun requestCheck(method: SetupTransport = state.setupTransport) {
             settingsOpen = false
             showSetup = false
-            checkRequested = true
+            requestedMethod = method
             onAction(XiaScreenAction.Retry)
         }
         fun openSettings(origin: FocusTarget) {
@@ -133,7 +141,7 @@ fun XiaScreenApp(
             restoreFocus = when (sheet) {
                 CompanionSheet.DIAGNOSTICS -> FocusTarget.DIAGNOSTICS
                 CompanionSheet.TROUBLESHOOTING -> FocusTarget.TROUBLESHOOTING
-                null -> null
+                CompanionSheet.MANUAL_PAIRING, null -> null
             }
             sheet = null
         }
@@ -160,7 +168,9 @@ fun XiaScreenApp(
 
         BackHandler(
             enabled = sheet == null && (settingsOpen ||
-                screen == CompanionScreen.CHECKING || screen == CompanionScreen.RECOVERY),
+                screen == CompanionScreen.CHECKING ||
+                screen == CompanionScreen.RECOVERY ||
+                screen == CompanionScreen.DISCONNECTED),
         ) {
             if (settingsOpen) closeSettings() else enterSetup()
         }
@@ -185,40 +195,85 @@ fun XiaScreenApp(
                     when (screen) {
                         CompanionScreen.SETUP -> SetupScreen(
                             transport = state.setupTransport,
+                            liveWifi = state.liveWifi,
+                            pairedPcs = state.pairedPcs,
+                            selectedPcId = state.selectedPcId,
+                            pairingState = state.pairingState,
+                            includeAudio = state.includeAudio,
+                            allowUsbNetworkFallback = state.allowUsbNetworkFallback,
+                            localNetworkDenied = state.localNetworkDenied,
+                            directStatusDetail = state.directStatusDetail,
                             onSelect = { onAction(XiaScreenAction.SelectTransport(it)) },
-                            onCheck = ::requestCheck,
+                            onCheck = { requestCheck() },
+                            onStartSharing = onStartSharing,
+                            onScanQr = onScanQr,
+                            onManualPair = { sheet = CompanionSheet.MANUAL_PAIRING },
+                            onCancelPairing = { onAction(XiaScreenAction.CancelPairing) },
+                            onSelectPc = { onAction(XiaScreenAction.SelectPairedPc(it)) },
+                            onForgetPc = { onAction(XiaScreenAction.ForgetPc(it)) },
+                            onIncludeAudio = { onAction(XiaScreenAction.SetIncludeAudio(it)) },
+                            onUsbNetworkFallback = { onAction(XiaScreenAction.SetUsbNetworkFallback(it)) },
+                            onRequestLocalNetwork = onRequestLocalNetworkPermission,
+                            onOpenAppSettings = onOpenAppSettings,
                             onTroubleshoot = ::openTroubleshooting,
                             troubleshootingFocus = setupHelpFocus,
                         )
                         CompanionScreen.CHECKING -> CheckingScreen(
-                            transport = state.setupTransport,
+                            transport = requestedMethod ?: state.observedTransport ?: state.setupTransport,
+                            observedTransport = state.observedTransport,
+                            applying = state.updating,
                             connection = state.connectionState,
                             isChecking = state.isChecking,
-                            onCheck = ::requestCheck,
+                            onCheck = { requestCheck(requestedMethod ?: state.observedTransport ?: state.setupTransport) },
+                            onViewCurrent = { requestedMethod = null },
                             onSetup = ::enterSetup,
+                            detail = state.directStatusDetail,
+                            onStartSharing = if (!state.advancedAdbMode && !state.directActive && state.selectedPc != null) {
+                                onStartSharing
+                            } else {
+                                null
+                            },
                         )
                         CompanionScreen.RECOVERY -> RecoveryScreen(
-                            transport = if (checkRequested) state.setupTransport else lastObservedTransport ?: state.setupTransport,
+                            transport = recoveryMethod,
                             issue = state.issue,
                             hadConnection = believesConnectionLost,
-                            onRetry = ::requestCheck,
+                            onRetry = { requestCheck(recoveryMethod) },
+                            onSetup = ::enterSetup,
+                            detail = state.directStatusDetail,
+                        )
+                        CompanionScreen.DISCONNECTED -> DisconnectedScreen(
+                            transport = state.disconnectedTransport ?: lastObservedTransport ?: state.setupTransport,
                             onSetup = ::enterSetup,
                         )
                         CompanionScreen.STREAM -> StreamScreen(
                             transport = state.observedTransport,
                             metrics = state.metrics,
+                            controls = state.controls,
+                            updating = state.updating,
+                            updateFailed = state.updateFailed,
+                            onChange = { onAction(XiaScreenAction.ChangeStream(it)) },
+                            isDisconnecting = state.isDisconnecting,
+                            disconnectError = state.disconnectError,
                             diagnosticsFocus = diagnosticsFocus,
                             settingsFocus = connectionSettingsFocus,
+                            onDisconnect = { onAction(XiaScreenAction.Disconnect) },
                             onDiagnostics = { sheet = CompanionSheet.DIAGNOSTICS },
                             onSettings = { openSettings(FocusTarget.CONNECTION_SETTINGS) },
+                            directActive = state.directActive,
                         )
                         CompanionScreen.SETTINGS -> SettingsScreen(
                             theme = state.themePreference,
+                            pairedPcs = state.pairedPcs,
+                            advancedAdbMode = state.advancedAdbMode,
                             onTheme = { onAction(XiaScreenAction.SelectTheme(it)) },
                             onSetupTransport = {
                                 onAction(XiaScreenAction.SelectTransport(it))
                                 enterSetup()
                             },
+                            onForgetPc = { onAction(XiaScreenAction.ForgetPc(it)) },
+                            onForgetAll = { onAction(XiaScreenAction.ForgetAllPcs) },
+                            onAdvancedAdbMode = { onAction(XiaScreenAction.SetAdvancedAdbMode(it)) },
                             onTroubleshoot = ::openTroubleshooting,
                             troubleshootingFocus = settingsHelpFocus,
                         )
@@ -235,6 +290,13 @@ fun XiaScreenApp(
                 onCheck = {
                     sheet = null
                     requestCheck()
+                },
+            )
+            CompanionSheet.MANUAL_PAIRING -> ManualPairingSheet(
+                onDismiss = ::closeSheet,
+                onSubmit = { inv, remember ->
+                    sheet = null
+                    onAction(XiaScreenAction.PairWithInvitation(inv, remember))
                 },
             )
             null -> Unit

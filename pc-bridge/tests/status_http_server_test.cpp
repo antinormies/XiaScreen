@@ -147,6 +147,40 @@ struct HttpResponse {
     return predicate();
 }
 
+TEST(StatusHttpServerTest, QualityRequiresOneCurrentSessionAndAnExplicitPairOfSettings) {
+    asio::io_context io;
+    std::atomic<int> applied{0};
+    auto server = std::make_shared<StatusHttpServer>(
+        io, [] { return "{}"; }, 0U, std::chrono::milliseconds{2000}, StatusHttpServer::DisconnectHandler{},
+        [&applied](std::string_view id, session::StreamChoice choice) -> StatusHttpServer::QualityResult {
+            using Outcome = StatusHttpServer::QualityOutcome;
+            if (id != "abc") return {Outcome::Conflict, {}};
+            if (choice != session::StreamChoice{"native", 90}) return {Outcome::Unsupported, {}};
+            return {Outcome::Accepted, [&applied](bool written) { if (written) ++applied; }};
+        });
+    std::string error;
+    ASSERT_TRUE(server->start(error));
+    std::jthread worker([&io]() { io.run(); });
+    const auto port = server->bound_port();
+    const std::string settings = "X-XiaScreen-Quality: native\r\nX-XiaScreen-Fps: 90\r\n";
+    const std::string session = "X-XiaScreen-Session: abc\r\n";
+    const auto valid = settings + session;
+    const auto post = [port](const std::string& headers) {
+        return http_request(port, "POST", "/quality", headers, true).status_line;
+    };
+    EXPECT_TRUE(post(valid).starts_with("HTTP/1.1 202"));
+    EXPECT_TRUE(post(settings).starts_with("HTTP/1.1 400"));
+    EXPECT_TRUE(post(session).starts_with("HTTP/1.1 400"));
+    EXPECT_TRUE(post(valid + settings).starts_with("HTTP/1.1 400"));
+    EXPECT_TRUE(post(valid + "Origin: http://localhost\r\n").starts_with("HTTP/1.1 403"));
+    EXPECT_TRUE(post(valid + "Content-Length: 10\r\n").starts_with("HTTP/1.1 400"));
+    EXPECT_TRUE(post(settings + "X-XiaScreen-Session: stale\r\n").starts_with("HTTP/1.1 409"));
+    EXPECT_TRUE(post(session + "X-XiaScreen-Quality: 720\r\nX-XiaScreen-Fps: 480\r\n").starts_with("HTTP/1.1 422"));
+    EXPECT_EQ(applied.load(), 1);
+    server->stop();
+    io.stop();
+}
+
 TEST(StatusHttpServerTest, ServesReadOnlyGetStatusIsolatedFromCustomViewerPort) {
     asio::io_context io;
 
@@ -758,6 +792,201 @@ TEST(StatusHttpServerTest, TracksScrcpySessionStateChangesWithoutStreamingBefore
     status_server->stop();
     viewer_server->stop();
     work_guard.reset();
+    io.stop();
+}
+
+TEST(StatusHttpServerTest, DisconnectEnforcesHeaderOriginMethodBodyAndSessionValidation) {
+    asio::io_context io;
+    std::mutex state_mutex;
+    std::string active_session_id = "00000001deadbeef01234567";
+    bool session_active = true;
+    std::atomic<int> disconnect_calls{0};
+    std::atomic<bool> after_response_ran{false};
+    std::atomic<bool> response_received_before_after_hook{false};
+
+    auto viewer_server = std::make_shared<HttpWsServer>(io, "127.0.0.1", 0, HttpWsCallbacks{});
+    std::string err;
+    ASSERT_TRUE(viewer_server->start(err)) << err;
+
+    auto status_server = std::make_shared<StatusHttpServer>(
+        io,
+        [&]() {
+            std::lock_guard<std::mutex> lock(state_mutex);
+            status::CompanionStatusSnapshot snap;
+            if (session_active) {
+                snap.state = watchdog::SessionState::Streaming;
+                snap.session_id = active_session_id;
+                snap.transport = "usb";
+                snap.video_frames = 10;
+            }
+            return status::serialize_companion_status_json(snap);
+        },
+        0U,
+        std::chrono::milliseconds{500},
+        [&](std::string_view req_session_id) -> StatusHttpServer::DisconnectResult {
+            disconnect_calls.fetch_add(1);
+            std::lock_guard<std::mutex> lock(state_mutex);
+            if (!session_active || active_session_id.empty()) {
+                return {.outcome = StatusHttpServer::DisconnectOutcome::NoActiveSession, .after_response = {}};
+            }
+            if (req_session_id != active_session_id) {
+                return {.outcome = StatusHttpServer::DisconnectOutcome::SessionMismatch, .after_response = {}};
+            }
+            session_active = false;
+            active_session_id.clear();
+            return {
+                .outcome = StatusHttpServer::DisconnectOutcome::Disconnected,
+                .after_response =
+                    [&]() {
+                        // Runs after async_write completes and socket is closed.
+                        after_response_ran.store(true);
+                    },
+            };
+        });
+    ASSERT_TRUE(status_server->start(err)) << err;
+
+    const std::uint16_t viewer_port = viewer_server->bound_port();
+    const std::uint16_t status_port = status_server->bound_port();
+    std::jthread io_thread([&]() { io.run(); });
+
+    // Viewer HTTP server must NEVER expose /disconnect.
+    {
+        const auto resp = http_request(
+            viewer_port,
+            "POST",
+            "/disconnect",
+            "X-XiaScreen-Session: 00000001deadbeef01234567\r\nContent-Length: 0\r\n");
+        EXPECT_NE(resp.status_line, "HTTP/1.1 200 OK");
+        EXPECT_EQ(disconnect_calls.load(), 0);
+    }
+
+    // Wrong methods on /disconnect -> 405 with Allow: POST, no CORS headers, no redirects.
+    for (const std::string_view method : {"GET", "OPTIONS", "PUT", "DELETE", "PATCH", "HEAD"}) {
+        const auto resp = http_request(status_port, method, "/disconnect");
+        EXPECT_EQ(resp.status_line, "HTTP/1.1 405 Method Not Allowed") << "method=" << method;
+        EXPECT_NE(resp.headers.find("Allow: POST"), std::string::npos);
+        EXPECT_EQ(resp.headers.find("Access-Control-"), std::string::npos);
+        EXPECT_EQ(resp.headers.find("Location:"), std::string::npos);
+    }
+
+    // Missing session header -> 400.
+    {
+        const auto resp = http_request(status_port, "POST", "/disconnect", "Content-Length: 0\r\n");
+        EXPECT_EQ(resp.status_line, "HTTP/1.1 400 Bad Request");
+        EXPECT_EQ(disconnect_calls.load(), 0);
+    }
+
+    // Empty session header -> 400.
+    {
+        const auto resp = http_request(
+            status_port,
+            "POST",
+            "/disconnect",
+            "X-XiaScreen-Session:   \r\nContent-Length: 0\r\n");
+        EXPECT_EQ(resp.status_line, "HTTP/1.1 400 Bad Request");
+        EXPECT_EQ(disconnect_calls.load(), 0);
+    }
+
+    // Duplicate session header -> 400.
+    {
+        const auto resp = http_request(
+            status_port,
+            "POST",
+            "/disconnect",
+            "X-XiaScreen-Session: 00000001deadbeef01234567\r\n"
+            "X-XiaScreen-Session: 00000001deadbeef01234567\r\n"
+            "Content-Length: 0\r\n");
+        EXPECT_EQ(resp.status_line, "HTTP/1.1 400 Bad Request");
+        EXPECT_EQ(disconnect_calls.load(), 0);
+    }
+
+    // Browser-originated headers -> 403 Forbidden, no CORS headers.
+    for (const std::string_view bad_hdr : {
+             "Origin: http://127.0.0.1:8765\r\n",
+             "Referer: http://example.com/\r\n",
+             "Sec-Fetch-Site: cross-site\r\n",
+             "Sec-Fetch-Mode: cors\r\n",
+         }) {
+        const std::string hdrs = std::string(bad_hdr) +
+                                 "X-XiaScreen-Session: 00000001deadbeef01234567\r\nContent-Length: 0\r\n";
+        const auto resp = http_request(status_port, "POST", "/disconnect", hdrs);
+        EXPECT_EQ(resp.status_line, "HTTP/1.1 403 Forbidden") << "hdr=" << bad_hdr;
+        EXPECT_EQ(resp.headers.find("Access-Control-"), std::string::npos);
+        EXPECT_EQ(disconnect_calls.load(), 0);
+    }
+
+    // Non-empty body / Transfer-Encoding -> 400 (no arbitrary controls or serials accepted).
+    {
+        const auto resp = send_raw_http(
+            status_port,
+            "POST /disconnect HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "X-XiaScreen-Session: 00000001deadbeef01234567\r\n"
+            "Content-Length: 15\r\n"
+            "Connection: close\r\n\r\n"
+            R"({"serial":"x"})");
+        EXPECT_EQ(resp.status_line, "HTTP/1.1 400 Bad Request");
+        EXPECT_EQ(disconnect_calls.load(), 0);
+    }
+    {
+        const auto resp = http_request(
+            status_port,
+            "POST",
+            "/disconnect",
+            "X-XiaScreen-Session: 00000001deadbeef01234567\r\nTransfer-Encoding: chunked\r\n");
+        EXPECT_EQ(resp.status_line, "HTTP/1.1 400 Bad Request");
+        EXPECT_EQ(disconnect_calls.load(), 0);
+    }
+
+    // Stale / mismatched sessionId -> 409 Conflict (session remains active).
+    {
+        const auto resp = http_request(
+            status_port,
+            "POST",
+            "/disconnect",
+            "X-XiaScreen-Session: stale-session-id\r\nContent-Length: 0\r\n");
+        EXPECT_EQ(resp.status_line, "HTTP/1.1 409 Conflict");
+        EXPECT_EQ(disconnect_calls.load(), 1);
+        EXPECT_FALSE(after_response_ran.load());
+    }
+
+    // Valid POST /disconnect with matching sessionId -> 200 OK, session stops, after_response runs.
+    {
+        const auto resp = http_request(
+            status_port,
+            "POST",
+            "/disconnect",
+            "X-XiaScreen-Session: 00000001deadbeef01234567\r\nContent-Length: 0\r\n");
+        EXPECT_EQ(resp.status_line, "HTTP/1.1 200 OK");
+        EXPECT_NE(resp.headers.find("Content-Type: application/json; charset=utf-8"), std::string::npos);
+        EXPECT_EQ(resp.headers.find("Access-Control-"), std::string::npos);
+        EXPECT_NE(resp.body.find(R"("ok":true)"), std::string::npos);
+        EXPECT_NE(resp.body.find(R"("disconnected":true)"), std::string::npos);
+        response_received_before_after_hook.store(true);
+    }
+    EXPECT_TRUE(response_received_before_after_hook.load());
+    EXPECT_TRUE(wait_until([&]() { return after_response_ran.load(); }));
+
+    // GET /status now reports idle and empty sessionId.
+    {
+        const auto resp = http_request(status_port, "GET", "/status");
+        EXPECT_EQ(resp.status_line, "HTTP/1.1 200 OK");
+        EXPECT_NE(resp.body.find(R"("state":"idle")"), std::string::npos);
+        EXPECT_NE(resp.body.find(R"("sessionId":"")"), std::string::npos);
+    }
+
+    // Replayed / duplicate POST /disconnect with the old sessionId -> 409 Conflict.
+    {
+        const auto resp = http_request(
+            status_port,
+            "POST",
+            "/disconnect",
+            "X-XiaScreen-Session: 00000001deadbeef01234567\r\nContent-Length: 0\r\n");
+        EXPECT_EQ(resp.status_line, "HTTP/1.1 409 Conflict");
+    }
+
+    status_server->stop();
+    viewer_server->stop();
     io.stop();
 }
 

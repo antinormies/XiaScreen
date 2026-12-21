@@ -1,6 +1,7 @@
 #pragma once
 
 #include "adb/adb_client.hpp"
+#include "native/native_media_sink.hpp"
 #include "net/http_ws_server.hpp"
 #include "platform/platform.hpp"
 #include "xiascreen/protocol/scrcpy_protocol.hpp"
@@ -23,14 +24,20 @@ namespace works::dreamteam::xiascreen::session {
 
 struct ScrcpyLaunchConfig {
     std::string video_codec = "h264"; // "h264" or "h265"
-    std::uint32_t max_size = 0;       // 0 = native full resolution (preserves >=1080p on 20:9 phones)
-    std::uint32_t max_fps = 60;
-    std::uint32_t video_bitrate_bps = 16000000;
+    std::uint32_t max_size = 1920;    // Gaming-tuned default (1920px cap); 0 = full native panel
+    std::uint32_t max_fps = 60;       // 0 = uncapped (follow device refresh rate; avoids Android FrameDropper jitter drops)
+    std::uint32_t video_bitrate_bps = 12000000;
     std::uint32_t audio_bitrate_bps = 128000;
+    std::string video_codec_options = "i-frame-interval=2,max-bframes=0";
     std::string virtual_display;      // optional e.g. "1920x1080" for scrcpy new_display
     bool enable_audio = true;
     bool enable_control = true;
+    bool downsize_on_error = true;
 };
+
+[[nodiscard]] std::string build_scrcpy_server_command(
+    const ScrcpyLaunchConfig& config,
+    std::string_view scid_hex);
 
 struct SessionMetrics {
     std::string device_name;
@@ -60,7 +67,8 @@ public:
         std::string serial,
         ScrcpyLaunchConfig config,
         std::shared_ptr<net::HttpWsServer> ws_server,
-        SessionCallbacks callbacks);
+        SessionCallbacks callbacks,
+        std::shared_ptr<native::NativeMediaSink> native_sink = nullptr);
 
     ~ScrcpySession();
 
@@ -75,7 +83,7 @@ public:
 
     [[nodiscard]] SessionMetrics metrics() const;
     [[nodiscard]] const std::string& serial() const noexcept { return serial_; }
-    [[nodiscard]] bool is_tcp() const noexcept { return serial_.find(':') != std::string::npos; }
+    [[nodiscard]] bool is_tcp() const noexcept { return adb::is_wireless_serial(serial_); }
 
 private:
     [[nodiscard]] bool open_loopback_acceptor(std::uint16_t& local_port_out, std::string& error_out);
@@ -92,6 +100,7 @@ private:
     std::string serial_;
     ScrcpyLaunchConfig config_;
     std::shared_ptr<net::HttpWsServer> ws_server_;
+    std::shared_ptr<native::NativeMediaSink> native_sink_;
     SessionCallbacks callbacks_;
 
     std::uint32_t scid_ = 0;

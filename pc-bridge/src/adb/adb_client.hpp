@@ -40,9 +40,15 @@ struct ReverseListResult {
 // An absent override uses 5037. Invalid explicit values have no endpoint.
 [[nodiscard]] std::optional<std::uint16_t> parse_adb_server_port(
     std::optional<std::string_view> override_port) noexcept;
+// ADB reports both host:port endpoints and paired wireless debugging service names.
+[[nodiscard]] bool is_wireless_serial(std::string_view serial) noexcept;
 [[nodiscard]] std::vector<AdbDevice> parse_track_devices_payload(std::string_view payload);
-[[nodiscard]] std::optional<AdbDevice> select_preferred_device(const std::vector<AdbDevice>& devices);
+[[nodiscard]] std::optional<AdbDevice> select_preferred_device(
+    const std::vector<AdbDevice>& devices,
+    bool prefer_tcp = false,
+    std::string_view active_serial = {});
 [[nodiscard]] std::optional<std::string> parse_ipv4_from_ip_output(std::string_view output);
+[[nodiscard]] std::optional<std::string> parse_wifi_ipv4_from_ip_output(std::string_view output);
 [[nodiscard]] std::vector<AdbReverseEntry> parse_reverse_list_output(std::string_view output);
 [[nodiscard]] std::optional<AdbReverseEntry> find_reverse_mapping(
     const std::vector<AdbReverseEntry>& entries,
@@ -106,6 +112,7 @@ public:
         std::string_view serial,
         std::uint16_t remote_port,
         std::string& error_out) const;
+    [[nodiscard]] std::optional<std::string> query_device_hardware_serial(std::string_view serial) const;
     [[nodiscard]] std::optional<std::string> query_device_wifi_ip(std::string_view serial) const;
     [[nodiscard]] std::optional<std::string> switch_device_to_wifi(
         std::string_view serial,

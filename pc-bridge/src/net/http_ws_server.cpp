@@ -40,6 +40,9 @@ struct ParsedHttpRequest {
     std::string target;
     std::string upgrade;
     std::string ws_key;
+    std::string origin;
+    std::string host;
+    std::string sec_fetch_site;
 };
 
 [[nodiscard]] std::optional<ParsedHttpRequest> parse_http_request(std::string_view raw) {
@@ -76,6 +79,12 @@ struct ParsedHttpRequest {
                 req.upgrade = to_lower_ascii(val);
             } else if (name == "sec-websocket-key") {
                 req.ws_key = std::string(val);
+            } else if (name == "origin") {
+                req.origin = std::string(val);
+            } else if (name == "host") {
+                req.host = std::string(val);
+            } else if (name == "sec-fetch-site") {
+                req.sec_fetch_site = to_lower_ascii(val);
             }
         }
         pos = next + 2U;
@@ -84,19 +93,64 @@ struct ParsedHttpRequest {
     return req;
 }
 
+[[nodiscard]] bool is_loopback_address(const asio::ip::address& addr) noexcept {
+    if (addr.is_loopback()) {
+        return true;
+    }
+    if (addr.is_v6()) {
+        const auto v6 = addr.to_v6();
+        if (v6.is_v4_mapped()) {
+            return asio::ip::make_address_v4(asio::ip::v4_mapped, v6).is_loopback();
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool is_valid_loopback_host(std::string_view host_hdr, std::uint16_t bound_port) {
+    if (host_hdr.empty()) {
+        return false;
+    }
+    const std::string lower = to_lower_ascii(host_hdr);
+    const std::string port_suffix = ":" + std::to_string(bound_port);
+    return lower == "127.0.0.1" || lower == ("127.0.0.1" + port_suffix) ||
+           lower == "localhost" || lower == ("localhost" + port_suffix) ||
+           lower == "[::1]" || lower == ("[::1]" + port_suffix);
+}
+
+[[nodiscard]] bool is_same_origin(std::string_view origin, std::string_view host_hdr) {
+    if (origin.empty()) {
+        return true;
+    }
+    if (host_hdr.empty()) {
+        return false;
+    }
+    const std::string lower_origin = to_lower_ascii(origin);
+    const std::string lower_host = to_lower_ascii(host_hdr);
+    return lower_origin == ("http://" + lower_host) || lower_origin == ("https://" + lower_host);
+}
+
 [[nodiscard]] std::string build_http_response(
     std::string_view status,
     std::string_view content_type,
-    std::string_view body) {
+    std::string_view body,
+    bool strict_admin_headers = false) {
     std::string resp;
-    resp.reserve(body.size() + 256U);
+    resp.reserve(body.size() + 384U);
     resp.append("HTTP/1.1 ");
     resp.append(status);
     resp.append("\r\nContent-Type: ");
     resp.append(content_type);
     resp.append("\r\nContent-Length: ");
     resp.append(std::to_string(body.size()));
-    resp.append("\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+    resp.append("\r\nCache-Control: no-store");
+    if (strict_admin_headers) {
+        resp.append(
+            "\r\nX-Content-Type-Options: nosniff"
+            "\r\nX-Frame-Options: DENY"
+            "\r\nReferrer-Policy: no-referrer"
+            "\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'");
+    }
+    resp.append("\r\nConnection: close\r\n\r\n");
     resp.append(body);
     return resp;
 }
@@ -125,9 +179,14 @@ public:
             if (droppable_delta && write_queue_.size() >= kMaxQueuedWsFramesPerClient) {
                 return; // Keep slow viewer from inflating latency or memory
             }
-            // Even for critical frames, drop oldest droppable frames if queue is saturated.
+            // Never evict write_queue_.front() while an async_write is in flight on it;
+            // evict the oldest *pending* queued frame (index 1) instead.
             if (write_queue_.size() >= kMaxQueuedWsFramesPerClient * 2U) {
-                write_queue_.pop_front();
+                if (writing_ && write_queue_.size() > 1U) {
+                    write_queue_.erase(write_queue_.begin() + 1);
+                } else if (!writing_ && !write_queue_.empty()) {
+                    write_queue_.pop_front();
+                }
             }
             write_queue_.push_back(std::move(frame));
             if (!writing_) {
@@ -179,11 +238,37 @@ private:
                 }
 
                 std::string_view path = parsed->target;
+                std::string_view query;
                 if (const std::size_t q = path.find('?'); q != std::string_view::npos) {
+                    query = path.substr(q + 1U);
                     path = path.substr(0, q);
                 }
 
                 if (path == "/ws" && parsed->upgrade == "websocket" && !parsed->ws_key.empty()) {
+                    // Block Cross-Site WebSocket Hijacking (CSWSH) from unrelated web origins.
+                    if (!parsed->origin.empty()) {
+                        if (!is_same_origin(parsed->origin, parsed->host)) {
+                            send_http_and_close(
+                                build_http_response("403 Forbidden", "text/plain", "Cross-origin WebSocket rejected", true));
+                            return;
+                        }
+                        if (!parsed->sec_fetch_site.empty() &&
+                            parsed->sec_fetch_site != "same-origin" &&
+                            parsed->sec_fetch_site != "none") {
+                            send_http_and_close(
+                                build_http_response("403 Forbidden", "text/plain", "Cross-site WebSocket rejected", true));
+                            return;
+                        }
+                    }
+                    std::error_code remote_ec;
+                    const auto remote_ep = socket_.remote_endpoint(remote_ec);
+                    if (!remote_ec && is_loopback_address(remote_ep.address()) &&
+                        !parsed->origin.empty() &&
+                        !is_valid_loopback_host(parsed->host, server_->bound_port())) {
+                        send_http_and_close(
+                            build_http_response("403 Forbidden", "text/plain", "Invalid WebSocket Host header", true));
+                        return;
+                    }
                     const std::string accept = protocol::compute_ws_accept_key(parsed->ws_key);
                     std::string upgrade_resp =
                         "HTTP/1.1 101 Switching Protocols\r\n"
@@ -222,6 +307,49 @@ private:
                     return;
                 }
 
+                auto is_local_admin_allowed = [&](bool require_post_csrf) -> bool {
+                    std::error_code remote_ec;
+                    const auto remote_ep = socket_.remote_endpoint(remote_ec);
+                    if (remote_ec || !is_loopback_address(remote_ep.address())) {
+                        return false;
+                    }
+                    if (!is_valid_loopback_host(parsed->host, server_->bound_port())) {
+                        return false;
+                    }
+                    if (!parsed->origin.empty() && !is_same_origin(parsed->origin, parsed->host)) {
+                        return false;
+                    }
+                    if (require_post_csrf && !parsed->sec_fetch_site.empty() &&
+                        parsed->sec_fetch_site != "same-origin" &&
+                        parsed->sec_fetch_site != "none") {
+                        return false;
+                    }
+                    return true;
+                };
+
+                if (parsed->method == "POST" && path.starts_with("/api/pair/")) {
+                    if (!is_local_admin_allowed(true)) {
+                        send_http_and_close(
+                            build_http_response("403 Forbidden", "text/plain", "Local loopback origin required", true));
+                        return;
+                    }
+                    const std::string_view action = path.substr(std::string_view("/api/pair/").size());
+                    std::string_view id_param;
+                    if (query.starts_with("id=")) {
+                        id_param = query.substr(3U);
+                        if (const std::size_t amp = id_param.find('&'); amp != std::string_view::npos) {
+                            id_param = id_param.substr(0, amp);
+                        }
+                    }
+                    if (const auto res = server_->handle_pair_action(action, id_param); res.has_value()) {
+                        send_http_and_close(
+                            build_http_response(res->first, "application/json; charset=utf-8", res->second, true));
+                    } else {
+                        send_http_and_close(build_http_response("404 Not Found", "text/plain", "Pairing unavailable", true));
+                    }
+                    return;
+                }
+
                 if (parsed->method != "GET") {
                     send_http_and_close(build_http_response("405 Method Not Allowed", "text/plain", "GET required"));
                     return;
@@ -236,6 +364,34 @@ private:
                 if (path == "/health") {
                     send_http_and_close(
                         build_http_response("200 OK", "application/json; charset=utf-8", server_->health_json()));
+                    return;
+                }
+
+                if (path == "/pair") {
+                    if (!is_local_admin_allowed(false)) {
+                        send_http_and_close(
+                            build_http_response("403 Forbidden", "text/plain", "Pairing UI is local-loopback only", true));
+                        return;
+                    }
+                    if (const auto html = server_->pair_html(); html.has_value()) {
+                        send_http_and_close(build_http_response("200 OK", "text/html; charset=utf-8", *html, true));
+                    } else {
+                        send_http_and_close(build_http_response("404 Not Found", "text/plain", "Direct pairing disabled in ADB mode", true));
+                    }
+                    return;
+                }
+
+                if (path == "/api/pair/status") {
+                    if (!is_local_admin_allowed(false)) {
+                        send_http_and_close(
+                            build_http_response("403 Forbidden", "text/plain", "Pairing API is local-loopback only", true));
+                        return;
+                    }
+                    if (const auto json = server_->pair_json(); json.has_value()) {
+                        send_http_and_close(build_http_response("200 OK", "application/json; charset=utf-8", *json, true));
+                    } else {
+                        send_http_and_close(build_http_response("404 Not Found", "text/plain", "Direct pairing disabled in ADB mode", true));
+                    }
                     return;
                 }
 
@@ -404,6 +560,7 @@ void HttpWsServer::stop() {
             }
         }
         clients_.clear();
+        client_count_approx_.store(0U, std::memory_order_relaxed);
     }
     for (auto& c : active) {
         c->close();
@@ -531,13 +688,15 @@ void HttpWsServer::clear_stream_caches() {
 void HttpWsServer::broadcast_binary_envelope(
     std::span<const std::byte> envelope_bytes,
     bool droppable_delta) {
-    auto ws_frame = std::make_shared<std::vector<std::byte>>(
-        protocol::encode_ws_server_frame(protocol::WsOpcode::Binary, envelope_bytes));
+    if (!has_clients()) {
+        return;
+    }
 
     std::vector<std::shared_ptr<WsClientSession>> active;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (clients_.empty()) {
+            client_count_approx_.store(0U, std::memory_order_relaxed);
             return;
         }
         active.reserve(clients_.size());
@@ -549,7 +708,15 @@ void HttpWsServer::broadcast_binary_envelope(
                 it = clients_.erase(it);
             }
         }
+        client_count_approx_.store(active.size(), std::memory_order_relaxed);
     }
+
+    if (active.empty()) {
+        return;
+    }
+
+    auto ws_frame = std::make_shared<std::vector<std::byte>>(
+        protocol::encode_ws_server_frame(protocol::WsOpcode::Binary, envelope_bytes));
 
     for (auto& c : active) {
         c->enqueue_frame(ws_frame, droppable_delta);
@@ -583,6 +750,7 @@ void HttpWsServer::register_ws_client(std::shared_ptr<WsClientSession> client) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         clients_.push_back(client);
+        client_count_approx_.store(clients_.size(), std::memory_order_relaxed);
         status_ws = cached_status_ws_;
         geo_ws = cached_geometry_ws_;
         vcfg_ws = cached_video_config_ws_;
@@ -619,6 +787,7 @@ void HttpWsServer::unregister_ws_client(const WsClientSession* client) {
                 return !sp || sp.get() == client;
             }),
         clients_.end());
+    client_count_approx_.store(clients_.size(), std::memory_order_relaxed);
 }
 
 void HttpWsServer::handle_client_text(std::string_view text) {
@@ -632,6 +801,29 @@ std::string HttpWsServer::health_json() const {
         return callbacks_.build_health_json();
     }
     return R"({"ok":true})";
+}
+
+std::optional<std::string> HttpWsServer::pair_html() const {
+    if (callbacks_.build_pair_html) {
+        return callbacks_.build_pair_html();
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> HttpWsServer::pair_json() const {
+    if (callbacks_.build_pair_json) {
+        return callbacks_.build_pair_json();
+    }
+    return std::nullopt;
+}
+
+std::optional<std::pair<std::string, std::string>> HttpWsServer::handle_pair_action(
+    std::string_view action,
+    std::string_view id) const {
+    if (callbacks_.on_pair_action) {
+        return callbacks_.on_pair_action(action, id);
+    }
+    return std::nullopt;
 }
 
 } // namespace works::dreamteam::xiascreen::net

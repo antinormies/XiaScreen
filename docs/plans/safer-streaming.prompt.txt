@@ -1,0 +1,1 @@
+does the retry connection according the wifi or cable method? Also do the user need to be developer mode and activate the adb? that kinda dangerous. research another way safer yet not lowering the stream quality

@@ -31,10 +31,6 @@ constexpr std::uint16_t kAdbDefaultServerPort = 5037;
     return parse_adb_server_port(port ? std::optional<std::string_view>(port) : std::nullopt);
 }
 
-[[nodiscard]] bool looks_like_tcp_serial(std::string_view serial) noexcept {
-    return serial.find(':') != std::string_view::npos;
-}
-
 [[nodiscard]] bool is_adb_socket_spec(std::string_view token) noexcept {
     static constexpr std::array<std::string_view, 6> kPrefixes = {
         "tcp:",
@@ -112,6 +108,20 @@ std::optional<std::uint16_t> parse_adb_server_port(std::optional<std::string_vie
     return port;
 }
 
+bool is_wireless_serial(std::string_view serial) noexcept {
+    if (serial.find(':') != std::string_view::npos) {
+        return true;
+    }
+    if (serial.ends_with('.')) {
+        serial.remove_suffix(1);
+    }
+    constexpr std::string_view local = ".local";
+    if (serial.ends_with(local)) {
+        serial.remove_suffix(local.size());
+    }
+    return serial.ends_with("._adb-tls-connect._tcp") || serial.ends_with("._adb._tcp");
+}
+
 std::vector<AdbDevice> parse_track_devices_payload(std::string_view payload) {
     std::vector<AdbDevice> devices;
     std::size_t pos = 0;
@@ -130,7 +140,7 @@ std::vector<AdbDevice> parse_track_devices_payload(std::string_view payload) {
             continue;
         }
         const std::size_t sep = line.find_first_of("\t ");
-        if (sep == std::string_view::npos) {
+        if (sep == std::string_view::npos || sep == 0U) {
             continue;
         }
         const std::string_view serial = line.substr(0, sep);
@@ -145,26 +155,78 @@ std::vector<AdbDevice> parse_track_devices_payload(std::string_view payload) {
         devices.push_back(AdbDevice{
             .serial = std::string(serial),
             .state = std::string(state),
-            .is_tcp = looks_like_tcp_serial(serial),
+            .is_tcp = is_wireless_serial(serial),
         });
     }
     return devices;
 }
 
-std::optional<AdbDevice> select_preferred_device(const std::vector<AdbDevice>& devices) {
-    // Prefer ready USB device over Wi-Fi TCP device for lowest latency & highest stability.
-    for (const auto& d : devices) {
-        if (d.state == "device" && !d.is_tcp) {
-            return d;
+std::optional<AdbDevice> select_preferred_device(
+    const std::vector<AdbDevice>& devices,
+    bool prefer_tcp,
+    std::string_view active_serial) {
+    // ADB can reorder the snapshot on every update. Keep the current session on ties.
+    for (const bool wireless : {prefer_tcp, !prefer_tcp}) {
+        const AdbDevice* first = nullptr;
+        for (const auto& d : devices) {
+            if (d.state != "device" || d.serial.empty() || d.is_tcp != wireless) {
+                continue;
+            }
+            if (d.serial == active_serial) {
+                return d;
+            }
+            if (!first) {
+                first = &d;
+            }
         }
-    }
-    for (const auto& d : devices) {
-        if (d.state == "device") {
-            return d;
+        if (first) {
+            return *first;
         }
     }
     return std::nullopt;
 }
+
+namespace {
+
+[[nodiscard]] bool is_wifi_or_lan_interface(std::string_view iface) noexcept {
+    return iface.starts_with("wlan") ||
+           iface.starts_with("swlan") ||
+           iface.starts_with("ap") ||
+           iface.starts_with("wifi") ||
+           iface.starts_with("eth") ||
+           iface.starts_with("rndis") ||
+           iface.starts_with("usb");
+}
+
+[[nodiscard]] bool is_cellular_or_loopback_interface(std::string_view iface) noexcept {
+    return iface == "lo" ||
+           iface.starts_with("ccmni") ||
+           iface.starts_with("rmnet") ||
+           iface.starts_with("pdp") ||
+           iface.starts_with("wwan") ||
+           iface.starts_with("tun") ||
+           iface.starts_with("dummy");
+}
+
+[[nodiscard]] std::optional<std::string_view> extract_line_interface(std::string_view line) noexcept {
+    // Handles both `ip -o -4 addr` ("24: wlan0 inet ...") and `ip route` ("... dev wlan0 ...").
+    const auto tokens = split_whitespace(line);
+    for (std::size_t i = 0; i + 1U < tokens.size(); ++i) {
+        if (tokens[i] == "dev") {
+            return tokens[i + 1U];
+        }
+    }
+    if (tokens.size() >= 3U && !tokens[0].empty() && tokens[0].back() == ':') {
+        std::string_view name = tokens[1];
+        if (const std::size_t at = name.find('@'); at != std::string_view::npos) {
+            name = name.substr(0, at);
+        }
+        return name;
+    }
+    return std::nullopt;
+}
+
+} // namespace
 
 std::optional<std::string> parse_ipv4_from_ip_output(std::string_view output) {
     // Matches `inet 192.168.1.42/24` or `src 192.168.1.42`
@@ -189,6 +251,43 @@ std::optional<std::string> parse_ipv4_from_ip_output(std::string_view output) {
         }
     }
     return std::nullopt;
+}
+
+std::optional<std::string> parse_wifi_ipv4_from_ip_output(std::string_view output) {
+    std::optional<std::string> fallback;
+    std::size_t pos = 0;
+    while (pos < output.size()) {
+        std::size_t eol = output.find('\n', pos);
+        if (eol == std::string_view::npos) {
+            eol = output.size();
+        }
+        std::string_view line = output.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1U);
+        }
+        pos = (eol < output.size()) ? (eol + 1U) : output.size();
+
+        if (line.empty()) {
+            continue;
+        }
+
+        const auto iface = extract_line_interface(line);
+        if (iface.has_value() && is_cellular_or_loopback_interface(*iface)) {
+            continue;
+        }
+
+        const auto ip = parse_ipv4_from_ip_output(line);
+        if (!ip.has_value()) {
+            continue;
+        }
+        if (iface.has_value() && is_wifi_or_lan_interface(*iface)) {
+            return ip;
+        }
+        if (!fallback.has_value()) {
+            fallback = ip;
+        }
+    }
+    return fallback;
 }
 
 std::vector<AdbReverseEntry> parse_reverse_list_output(std::string_view output) {
@@ -514,20 +613,45 @@ bool AdbCommands::remove_tcp_reverse(
     return true;
 }
 
+std::optional<std::string> AdbCommands::query_device_hardware_serial(std::string_view serial) const {
+    if (serial.empty()) {
+        return std::nullopt;
+    }
+    const auto res = platform::run_command_capture(
+        {adb_exe_.string(), "-s", std::string(serial), "shell", "getprop", "ro.serialno"},
+        std::chrono::milliseconds{1500});
+    if (res.exit_code != 0) {
+        return std::nullopt;
+    }
+    std::string_view out(res.output);
+    while (!out.empty() && (out.front() == ' ' || out.front() == '\t' || out.front() == '\r' || out.front() == '\n')) {
+        out.remove_prefix(1U);
+    }
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t' || out.back() == '\r' || out.back() == '\n')) {
+        out.remove_suffix(1U);
+    }
+    if (out.empty() || out.find_first_of("\r\n\t ") != std::string_view::npos) {
+        return std::nullopt;
+    }
+    return std::string(out);
+}
+
 std::optional<std::string> AdbCommands::query_device_wifi_ip(std::string_view serial) const {
+    // Check all IPv4 interfaces first and prefer Wi-Fi / Hotspot LAN interfaces (wlan0, swlan0, ap0)
+    // while ignoring cellular mobile data interfaces (ccmni*, rmnet*).
+    const auto addr_res = platform::run_command_capture(
+        {adb_exe_.string(), "-s", std::string(serial), "shell", "ip", "-o", "-4", "addr", "show"},
+        std::chrono::milliseconds{4000});
+    if (addr_res.exit_code == 0) {
+        if (const auto ip = parse_wifi_ipv4_from_ip_output(addr_res.output); ip.has_value()) {
+            return ip;
+        }
+    }
     const auto route_res = platform::run_command_capture(
         {adb_exe_.string(), "-s", std::string(serial), "shell", "ip", "route"},
         std::chrono::milliseconds{4000});
     if (route_res.exit_code == 0) {
-        if (const auto ip = parse_ipv4_from_ip_output(route_res.output); ip.has_value()) {
-            return ip;
-        }
-    }
-    const auto wlan_res = platform::run_command_capture(
-        {adb_exe_.string(), "-s", std::string(serial), "shell", "ip", "-o", "-4", "addr", "show", "wlan0"},
-        std::chrono::milliseconds{4000});
-    if (wlan_res.exit_code == 0) {
-        return parse_ipv4_from_ip_output(wlan_res.output);
+        return parse_wifi_ipv4_from_ip_output(route_res.output);
     }
     return std::nullopt;
 }
@@ -538,7 +662,7 @@ std::optional<std::string> AdbCommands::switch_device_to_wifi(
     std::string& error_out) const {
     const auto ip = query_device_wifi_ip(serial);
     if (!ip.has_value()) {
-        error_out = "Could not detect phone Wi-Fi IPv4 address (ensure phone is connected to 5 GHz Wi-Fi).";
+        error_out = "Phone is not connected to Wi-Fi (no wlan0/hotspot IPv4 found; cellular data cannot be used for LAN ADB). Connect the phone to the same Wi-Fi network as this PC and retry.";
         return std::nullopt;
     }
 

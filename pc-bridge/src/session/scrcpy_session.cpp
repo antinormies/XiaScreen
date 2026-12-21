@@ -29,6 +29,35 @@ constexpr std::string_view kRemoteServerJarPath = "/data/local/tmp/scrcpy-server
 
 } // namespace
 
+std::string build_scrcpy_server_command(
+    const ScrcpyLaunchConfig& config,
+    std::string_view scid_hex) {
+    std::string shell_cmd =
+        "CLASSPATH=" + std::string(kRemoteServerJarPath) +
+        " app_process / com.genymobile.scrcpy.Server " + std::string(kScrcpyServerVersion) +
+        " scid=" + std::string(scid_hex) +
+        " log_level=info" +
+        " video=true" +
+        " audio=" + (config.enable_audio ? "true" : "false") +
+        " control=" + (config.enable_control ? "true" : "false") +
+        " video_codec=" + config.video_codec +
+        (config.downsize_on_error ? "" : " downsize_on_error=false") +
+        " max_size=" + std::to_string(config.max_size) +
+        (config.max_fps > 0U ? (" max_fps=" + std::to_string(config.max_fps)) : "") +
+        (config.virtual_display.empty() ? "" : (" new_display=" + config.virtual_display)) +
+        " video_bit_rate=" + std::to_string(config.video_bitrate_bps) +
+        " audio_codec=opus" +
+        " audio_bit_rate=" + std::to_string(config.audio_bitrate_bps) +
+        (config.video_codec_options.empty() ? "" : (" video_codec_options=" + config.video_codec_options)) +
+        " tunnel_forward=false" +
+        " send_device_meta=true" +
+        " send_stream_meta=true" +
+        " send_frame_meta=true" +
+        " cleanup=true" +
+        " power_on=true";
+    return shell_cmd;
+}
+
 ScrcpySession::ScrcpySession(
     asio::io_context& io,
     std::filesystem::path adb_exe,
@@ -36,12 +65,14 @@ ScrcpySession::ScrcpySession(
     std::string serial,
     ScrcpyLaunchConfig config,
     std::shared_ptr<net::HttpWsServer> ws_server,
-    SessionCallbacks callbacks)
+    SessionCallbacks callbacks,
+    std::shared_ptr<native::NativeMediaSink> native_sink)
     : adb_exe_(std::move(adb_exe)),
       server_jar_(std::move(server_jar)),
       serial_(std::move(serial)),
       config_(std::move(config)),
       ws_server_(std::move(ws_server)),
+      native_sink_(std::move(native_sink)),
       callbacks_(std::move(callbacks)),
       acceptor_(io),
       video_socket_(io),
@@ -131,6 +162,9 @@ void ScrcpySession::initialize_stream_demuxers() {
                         vcodec = metrics_.video_codec.value_or(protocol::CodecId::H264);
                         acodec = metrics_.audio_codec.value_or(protocol::CodecId::Disabled);
                     }
+                    if (native_sink_) {
+                        native_sink_->on_video_format(vcodec, session_meta.width, session_meta.height);
+                    }
                     if (ws_server_) {
                         auto env = protocol::build_session_geometry_envelope(
                             session_meta,
@@ -160,14 +194,18 @@ void ScrcpySession::initialize_stream_demuxers() {
                         metrics_.video_bytes += payload.size();
                     }
 
-                    std::uint8_t flags = 0;
-                    if (header.is_config) {
-                        flags |= protocol::kWsFlagConfig;
+                    if (native_sink_) {
+                        native_sink_->on_video_packet(header, payload);
                     }
-                    if (header.is_keyframe) {
-                        flags |= protocol::kWsFlagKeyFrame;
-                    }
-                    if (ws_server_) {
+
+                    if (ws_server_ && (header.is_config || ws_server_->has_clients())) {
+                        std::uint8_t flags = 0;
+                        if (header.is_config) {
+                            flags |= protocol::kWsFlagConfig;
+                        }
+                        if (header.is_keyframe) {
+                            flags |= protocol::kWsFlagKeyFrame;
+                        }
                         auto env = protocol::build_media_envelope(
                             protocol::WsMediaType::Video,
                             flags,
@@ -218,6 +256,9 @@ void ScrcpySession::initialize_stream_demuxers() {
                                 has_geometry = true;
                             }
                         }
+                        if (native_sink_) {
+                            native_sink_->on_audio_codec(codec);
+                        }
                         if (has_geometry && ws_server_) {
                             auto env = protocol::build_session_geometry_envelope(
                                 session_meta,
@@ -240,7 +281,10 @@ void ScrcpySession::initialize_stream_demuxers() {
                             }
                             metrics_.audio_bytes += payload.size();
                         }
-                        if (ws_server_) {
+                        if (native_sink_) {
+                            native_sink_->on_audio_packet(header, payload);
+                        }
+                        if (ws_server_ && (header.is_config || ws_server_->has_clients())) {
                             std::uint8_t flags = 0;
                             if (header.is_config) {
                                 flags |= protocol::kWsFlagConfig;
@@ -277,8 +321,13 @@ void ScrcpySession::mark_audio_disabled(bool only_if_unset) {
             }
         }
     }
-    if (updated && callbacks_.on_metadata_updated) {
-        callbacks_.on_metadata_updated();
+    if (updated) {
+        if (native_sink_) {
+            native_sink_->on_audio_codec(protocol::CodecId::Disabled);
+        }
+        if (callbacks_.on_metadata_updated) {
+            callbacks_.on_metadata_updated();
+        }
     }
 }
 
@@ -325,28 +374,7 @@ bool ScrcpySession::start(std::string& error_out) {
     // Start listening for scrcpy-server's sequential reverse connections BEFORE launching app_process.
     accept_next_socket();
 
-    std::string shell_cmd =
-        "CLASSPATH=" + std::string(kRemoteServerJarPath) +
-        " app_process / com.genymobile.scrcpy.Server " + std::string(kScrcpyServerVersion) +
-        " scid=" + scid_hex +
-        " log_level=info" +
-        " video=true" +
-        " audio=" + (config_.enable_audio ? "true" : "false") +
-        " control=" + (config_.enable_control ? "true" : "false") +
-        " video_codec=" + config_.video_codec +
-        " max_size=" + std::to_string(config_.max_size) +
-        " max_fps=" + std::to_string(config_.max_fps) +
-        (config_.virtual_display.empty() ? "" : (" new_display=" + config_.virtual_display)) +
-        " video_bit_rate=" + std::to_string(config_.video_bitrate_bps) +
-        " audio_codec=opus" +
-        " audio_bit_rate=" + std::to_string(config_.audio_bitrate_bps) +
-        " video_codec_options=i-frame-interval=2" +
-        " tunnel_forward=false" +
-        " send_device_meta=true" +
-        " send_stream_meta=true" +
-        " send_frame_meta=true" +
-        " cleanup=true" +
-        " power_on=true";
+    const std::string shell_cmd = build_scrcpy_server_command(config_, scid_hex);
 
     const std::vector<std::string> launch_args = {
         adb_exe_.string(),

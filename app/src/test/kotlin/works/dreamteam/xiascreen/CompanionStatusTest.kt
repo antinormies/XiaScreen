@@ -1,8 +1,11 @@
 package works.dreamteam.xiascreen
 
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CompanionStatusTest {
@@ -58,6 +61,60 @@ class CompanionStatusTest {
         assertInvalid(streamingPayload.replace("streaming", "unexpected"))
         assertInvalid(streamingPayload.replace("wifi", "cellular"))
         assertInvalid(streamingPayload + " extra")
+    }
+
+    @Test
+    fun validatesSessionIdHeaderTokensAndRejectsUnsafeValues() = runTest {
+        assertTrue(isValidSessionId("00000001deadbeef01234567"))
+        assertTrue(isValidSessionId("opaque_token-v1.2:abc"))
+        assertFalse(isValidSessionId(""))
+        assertFalse(isValidSessionId("bad\r\nid"))
+        assertFalse(isValidSessionId("bad\nid"))
+        assertFalse(isValidSessionId("bad\u0000id"))
+        assertFalse(isValidSessionId("bad id"))
+        assertFalse(isValidSessionId("non-ascii-é"))
+        assertFalse(isValidSessionId("a".repeat(MAX_SESSION_ID_LENGTH + 1)))
+
+        // Status parser also rejects unsafe sessionIds.
+        assertInvalid(streamingPayload.replace("test-session", "bad\\nid"))
+        assertInvalid(streamingPayload.replace("test-session", "non-ascii-é"))
+        assertInvalid(streamingPayload.replace("test-session", "a".repeat(MAX_SESSION_ID_LENGTH + 1)))
+
+        // LoopbackStatusSource rejects invalid sessionIds without throwing in OkHttp header builder.
+        val source = LoopbackStatusSource()
+        assertEquals(DisconnectResult.Failed(ConnectionIssue.INVALID_RESPONSE), source.disconnect("bad\r\nid"))
+        assertEquals(DisconnectResult.Failed(ConnectionIssue.INVALID_RESPONSE), source.disconnect("non-ascii-é"))
+        assertEquals(
+            DisconnectResult.Failed(ConnectionIssue.INVALID_RESPONSE),
+            source.disconnect("a".repeat(MAX_SESSION_ID_LENGTH + 1)),
+        )
+    }
+
+    @Test
+    fun parsesValidDisconnectResponseAndRejectsMalformedOnes() {
+        parseDisconnectResponse("""{"ok":true,"disconnected":true,"state":"idle"}""")
+        assertThrows(IllegalArgumentException::class.java) {
+            parseDisconnectResponse("""{"ok":false,"disconnected":true}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            parseDisconnectResponse("""{"ok":true,"disconnected":false}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            parseDisconnectResponse("""{"ok":"true","disconnected":true}""")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            parseDisconnectResponse("not json")
+        }
+    }
+
+    @Test
+    fun oldOrMalformedControlMetadataLeavesDiagnosticsReadable() {
+        assertNull(parseCompanionStatus(streamingPayload).controls)
+        val broken = streamingPayload.replace("futureField", "controls").replace(
+            "\"ignored\"", """{"sourceWidth":-1}""",
+        )
+        assertNull(parseCompanionStatus(broken).controls)
+        assertEquals(60L, parseCompanionStatus(broken).videoFrames)
     }
 
     private fun assertInvalid(payload: String) {

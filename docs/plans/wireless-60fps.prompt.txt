@@ -1,0 +1,1 @@
+good, now I want you to validate conenct the mobile screen to the pc app via wireless and make stable for 60fps

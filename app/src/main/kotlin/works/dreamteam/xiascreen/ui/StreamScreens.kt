@@ -38,31 +38,82 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.NumberFormat
 import kotlin.math.roundToInt
+import works.dreamteam.xiascreen.DisconnectError
 import works.dreamteam.xiascreen.FpsSample
 import works.dreamteam.xiascreen.R
 import works.dreamteam.xiascreen.SetupTransport
+import works.dreamteam.xiascreen.StreamControls
 import works.dreamteam.xiascreen.StreamMetrics
+import works.dreamteam.xiascreen.StreamSelection
 
 @Composable
 internal fun StreamScreen(
     transport: SetupTransport?,
     metrics: StreamMetrics?,
+    controls: StreamControls?,
+    updating: Boolean,
+    updateFailed: Boolean,
+    onChange: (StreamSelection) -> Unit,
+    isDisconnecting: Boolean,
+    disconnectError: DisconnectError?,
     diagnosticsFocus: FocusRequester,
     settingsFocus: FocusRequester,
+    onDisconnect: () -> Unit,
     onDiagnostics: () -> Unit,
     onSettings: () -> Unit,
+    directActive: Boolean = false,
 ) {
     XiaScreenLayout(
         actions = {
+            XiaButton(
+                label = stringResource(
+                    when {
+                        isDisconnecting -> R.string.disconnecting_busy
+                        directActive -> R.string.stop_sharing
+                        else -> R.string.disconnect
+                    },
+                ),
+                onClick = onDisconnect,
+                modifier = Modifier.fillMaxWidth(),
+                variant = ButtonVariant.DESTRUCTIVE,
+                icon = R.drawable.ic_xia_close,
+                enabled = !updating,
+                busy = isDisconnecting,
+            )
             XiaButton(stringResource(R.string.view_diagnostics), onDiagnostics,
-                Modifier.fillMaxWidth().focusRequester(diagnosticsFocus), icon = R.drawable.ic_xia_gauge)
+                Modifier.fillMaxWidth().focusRequester(diagnosticsFocus),
+                variant = ButtonVariant.SECONDARY, icon = R.drawable.ic_xia_gauge)
             XiaButton(stringResource(R.string.connection_settings), onSettings,
                 Modifier.fillMaxWidth().focusRequester(settingsFocus), variant = ButtonVariant.GHOST,
                 icon = R.drawable.ic_xia_chevron, trailingIcon = true)
         },
     ) {
         XiaHeading(stringResource(R.string.streaming_title), stringResource(R.string.streaming_description))
+        if (disconnectError != null) {
+            val (alertTitle, alertDescription) = when (disconnectError) {
+                DisconnectError.UNSUPPORTED ->
+                    R.string.disconnect_failed_title to R.string.disconnect_unsupported_description
+                DisconnectError.UNREACHABLE ->
+                    R.string.disconnect_failed_title to R.string.disconnect_unreachable_description
+                DisconnectError.TIMEOUT ->
+                    R.string.disconnect_failed_title to R.string.disconnect_timeout_description
+                DisconnectError.INVALID_RESPONSE ->
+                    R.string.disconnect_failed_title to R.string.disconnect_invalid_description
+                DisconnectError.SESSION_CHANGED ->
+                    R.string.disconnect_session_changed_title to R.string.disconnect_session_changed_description
+            }
+            InlineAlert(stringResource(alertTitle), stringResource(alertDescription))
+        }
         IncomingRateCard(metrics?.incomingFps, metrics?.fpsHistory.orEmpty())
+        if (controls != null) {
+            if (updateFailed) {
+                InlineAlert(stringResource(R.string.change_failed), stringResource(R.string.change_failed_detail))
+            }
+            StreamSettings(controls, updating, isDisconnecting, onChange)
+        } else {
+            Text(stringResource(R.string.controls_unavailable), color = LocalXiaColors.current.muted,
+                style = MaterialTheme.typography.bodyMedium)
+        }
         StreamDetails(
             title = stringResource(R.string.stream_details),
             transport = transport,

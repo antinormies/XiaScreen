@@ -3,10 +3,13 @@ package works.dreamteam.xiascreen.ui
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -17,12 +20,18 @@ import androidx.compose.ui.unit.dp
 import works.dreamteam.xiascreen.R
 import works.dreamteam.xiascreen.SetupTransport
 import works.dreamteam.xiascreen.ThemePreference
+import works.dreamteam.xiascreen.direct.PairedPc
 
 @Composable
 internal fun SettingsScreen(
     theme: ThemePreference,
+    pairedPcs: List<PairedPc>,
+    advancedAdbMode: Boolean,
     onTheme: (ThemePreference) -> Unit,
     onSetupTransport: (SetupTransport) -> Unit,
+    onForgetPc: (String) -> Unit,
+    onForgetAll: () -> Unit,
+    onAdvancedAdbMode: (Boolean) -> Unit,
     onTroubleshoot: () -> Unit,
     troubleshootingFocus: FocusRequester,
 ) {
@@ -81,6 +90,58 @@ internal fun SettingsScreen(
                         icon = R.drawable.ic_xia_alert,
                         onClick = onTroubleshoot,
                         modifier = Modifier.focusRequester(troubleshootingFocus),
+                    )
+                }
+            }
+            if (pairedPcs.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionTitle(stringResource(R.string.paired_pcs_section))
+                    ConnectionCard(contentPadding = PaddingValues(12.dp)) {
+                        pairedPcs.forEachIndexed { index, pc ->
+                            if (index > 0) XiaDivider()
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(pc.pcName, style = MaterialTheme.typography.labelLarge)
+                                    Text(
+                                        if (pc.remembered) {
+                                            stringResource(R.string.paired_pc_trusted, pc.shortFingerprint)
+                                        } else {
+                                            stringResource(R.string.paired_pc_session_only, pc.shortFingerprint)
+                                        },
+                                        color = LocalXiaColors.current.muted,
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                                XiaButton(
+                                    stringResource(R.string.forget_pc),
+                                    { onForgetPc(pc.pcId) },
+                                    variant = ButtonVariant.GHOST,
+                                )
+                            }
+                        }
+                        if (pairedPcs.size > 1) {
+                            XiaDivider()
+                            XiaButton(
+                                stringResource(R.string.forget_all_pcs),
+                                onForgetAll,
+                                Modifier.fillMaxWidth(),
+                                variant = ButtonVariant.DESTRUCTIVE,
+                            )
+                        }
+                    }
+                }
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionTitle(stringResource(R.string.advanced_mode_section))
+                ConnectionCard(contentPadding = PaddingValues(12.dp)) {
+                    ToggleOptionRow(
+                        title = stringResource(R.string.advanced_adb_title),
+                        description = stringResource(R.string.advanced_adb_detail),
+                        checked = advancedAdbMode,
+                        onCheckedChange = onAdvancedAdbMode,
                     )
                 }
             }

@@ -2,6 +2,7 @@
 
 #include <asio.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -17,9 +18,12 @@ namespace works::dreamteam::xiascreen::net {
 class WsClientSession;
 
 struct HttpWsCallbacks {
-    std::function<std::string()> build_health_json;
-    std::function<void(std::string_view client_text)> on_client_text;
-    std::function<void()> on_client_joined;
+    std::function<std::string()> build_health_json{};
+    std::function<void(std::string_view client_text)> on_client_text{};
+    std::function<void()> on_client_joined{};
+    std::function<std::string()> build_pair_html{};
+    std::function<std::string()> build_pair_json{};
+    std::function<std::pair<std::string, std::string>(std::string_view action, std::string_view id)> on_pair_action{};
 };
 
 // Lightweight cross-OS HTTP/1.1 + RFC 6455 WebSocket broadcaster built on standalone Asio.
@@ -36,6 +40,9 @@ public:
 
     [[nodiscard]] std::uint16_t bound_port() const noexcept { return bound_port_; }
     [[nodiscard]] std::size_t client_count() const;
+    [[nodiscard]] bool has_clients() const noexcept {
+        return client_count_approx_.load(std::memory_order_relaxed) > 0U;
+    }
 
     void set_cached_status_json(std::string status_json);
     void set_cached_geometry_frame(std::vector<std::byte> envelope_bytes);
@@ -53,6 +60,11 @@ public:
     void unregister_ws_client(const WsClientSession* client);
     void handle_client_text(std::string_view text);
     [[nodiscard]] std::string health_json() const;
+    [[nodiscard]] std::optional<std::string> pair_html() const;
+    [[nodiscard]] std::optional<std::string> pair_json() const;
+    [[nodiscard]] std::optional<std::pair<std::string, std::string>> handle_pair_action(
+        std::string_view action,
+        std::string_view id) const;
 
 private:
     void do_accept();
@@ -66,6 +78,7 @@ private:
 
     mutable std::mutex mutex_;
     std::vector<std::weak_ptr<WsClientSession>> clients_;
+    std::atomic<std::size_t> client_count_approx_{0};
     std::shared_ptr<const std::vector<std::byte>> cached_status_ws_;
     std::shared_ptr<const std::vector<std::byte>> cached_geometry_ws_;
     std::shared_ptr<const std::vector<std::byte>> cached_video_config_ws_;

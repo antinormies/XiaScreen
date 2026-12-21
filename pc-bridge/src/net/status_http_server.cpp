@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <optional>
 #include <utility>
 
@@ -13,6 +14,7 @@ namespace {
 
 constexpr std::size_t kMaxStatusHttpHeaderBytes = 8U * 1024U;
 constexpr std::size_t kMaxConcurrentStatusConnections = 32U;
+constexpr std::size_t kMaxSessionHeaderBytes = 128U;
 
 [[nodiscard]] std::string to_lower_ascii(std::string_view input) {
     std::string out;
@@ -33,10 +35,33 @@ constexpr std::size_t kMaxConcurrentStatusConnections = 32U;
     return input;
 }
 
+[[nodiscard]] bool is_valid_session_token(std::string_view token) noexcept {
+    if (token.empty() || token.size() > kMaxSessionHeaderBytes) {
+        return false;
+    }
+    for (const char ch : token) {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (uc <= 0x20U || uc >= 0x7FU) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct ParsedStatusRequest {
     std::string method;
     std::string target;
     bool has_upgrade = false;
+    bool has_browser_origin_header = false;
+    bool has_transfer_encoding = false;
+    bool has_expect = false;
+    bool invalid_content_length = false;
+    std::size_t content_length_count = 0;
+    std::uint64_t content_length = 0;
+    std::size_t session_header_count = 0;
+    std::string session_id;
+    std::optional<std::string> quality;
+    std::optional<std::string> fps;
 };
 
 [[nodiscard]] std::optional<ParsedStatusRequest> parse_status_http_request(std::string_view raw) {
@@ -66,6 +91,8 @@ struct ParsedStatusRequest {
     parsed.method.assign(req_line.substr(0, sp1));
     parsed.target.assign(req_line.substr(sp1 + 1U, sp2 - sp1 - 1U));
 
+    const std::string session_header_lower = to_lower_ascii(status::kCompanionSessionHeader);
+
     std::size_t pos = line_end + 2U;
     while (pos < raw.size()) {
         const std::size_t next = raw.find("\r\n", pos);
@@ -81,6 +108,31 @@ struct ParsedStatusRequest {
         const std::string_view val = trim_ows(line.substr(colon + 1U));
         if ((name == "upgrade" || name == "sec-websocket-key") && !val.empty()) {
             parsed.has_upgrade = true;
+        } else if (
+            name == "origin" ||
+            name == "referer" ||
+            name.rfind("sec-fetch-", 0U) == 0U) {
+            parsed.has_browser_origin_header = true;
+        } else if (name == "transfer-encoding") {
+            parsed.has_transfer_encoding = true;
+        } else if (name == "expect") {
+            parsed.has_expect = true;
+        } else if (name == "content-length") {
+            ++parsed.content_length_count;
+            std::uint64_t len = 0;
+            const auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), len);
+            if (val.empty() || ec != std::errc{} || ptr != val.data() + val.size()) {
+                parsed.invalid_content_length = true;
+            } else {
+                parsed.content_length = len;
+            }
+        } else if (name == "x-xiascreen-quality" || name == "x-xiascreen-fps") {
+            auto& field = name == "x-xiascreen-quality" ? parsed.quality : parsed.fps;
+            if (field) return std::nullopt;
+            field.emplace(val);
+        } else if (name == session_header_lower) {
+            ++parsed.session_header_count;
+            parsed.session_id.assign(val);
         }
         pos = next + 2U;
     }
@@ -191,39 +243,138 @@ private:
                     return;
                 }
 
-                if (parsed->target != status::kCompanionStatusPath) {
+                if (parsed->target == status::kCompanionStatusPath) {
+                    if (parsed->method != "GET") {
+                        send_and_close(build_status_http_response(
+                            "405 Method Not Allowed",
+                            "text/plain; charset=utf-8",
+                            "Method Not Allowed",
+                            "Allow: GET\r\n"));
+                        return;
+                    }
+
+                    if (parsed->has_upgrade) {
+                        send_and_close(build_status_http_response(
+                            "400 Bad Request",
+                            "text/plain; charset=utf-8",
+                            "Protocol upgrades are not supported"));
+                        return;
+                    }
+
                     send_and_close(build_status_http_response(
-                        "404 Not Found",
-                        "text/plain; charset=utf-8",
-                        "Not Found"));
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        server_->status_json()));
                     return;
                 }
 
-                if (parsed->method != "GET") {
-                    send_and_close(build_status_http_response(
-                        "405 Method Not Allowed",
-                        "text/plain; charset=utf-8",
-                        "Method Not Allowed",
-                        "Allow: GET\r\n"));
-                    return;
-                }
+                const bool quality = parsed->target == "/quality" && server_->on_quality_;
+                if (quality || (parsed->target == status::kCompanionDisconnectPath && server_->has_disconnect_handler())) {
+                    if (parsed->method != "POST") {
+                        send_and_close(build_status_http_response(
+                            "405 Method Not Allowed",
+                            "text/plain; charset=utf-8",
+                            "Method Not Allowed",
+                            "Allow: POST\r\n"));
+                        return;
+                    }
 
-                if (parsed->has_upgrade) {
-                    send_and_close(build_status_http_response(
-                        "400 Bad Request",
-                        "text/plain; charset=utf-8",
-                        "Protocol upgrades are not supported"));
-                    return;
+                    if (parsed->has_upgrade) {
+                        send_and_close(build_status_http_response(
+                            "400 Bad Request",
+                            "text/plain; charset=utf-8",
+                            "Protocol upgrades are not supported"));
+                        return;
+                    }
+
+                    if (parsed->has_browser_origin_header) {
+                        send_and_close(build_status_http_response(
+                            "403 Forbidden",
+                            "application/json; charset=utf-8",
+                            R"({"ok":false,"error":"forbidden_origin"})"));
+                        return;
+                    }
+
+                    const bool has_body_bytes = http_buf_.size() > header_end + 4U;
+                    if (parsed->has_transfer_encoding ||
+                        parsed->has_expect ||
+                        parsed->invalid_content_length ||
+                        parsed->content_length_count > 1U ||
+                        parsed->content_length > 0U ||
+                        has_body_bytes) {
+                        send_and_close(build_status_http_response(
+                            "400 Bad Request",
+                            "application/json; charset=utf-8",
+                            R"({"ok":false,"error":"empty_body_required"})"));
+                        return;
+                    }
+
+                    if (parsed->session_header_count != 1U ||
+                        !is_valid_session_token(parsed->session_id)) {
+                        send_and_close(build_status_http_response(
+                            "400 Bad Request",
+                            "application/json; charset=utf-8",
+                            R"({"ok":false,"error":"invalid_session_header"})"));
+                        return;
+                    }
+
+                    if (quality) {
+                        const auto choice = session::parse_stream_choice(
+                            parsed->quality.value_or(""), parsed->fps.value_or(""));
+                        if (!choice) {
+                            send_and_close(build_status_http_response(
+                                "400 Bad Request", "application/json", R"({"error":"invalid_choice"})"));
+                            return;
+                        }
+                        auto change = server_->on_quality_(parsed->session_id, *choice);
+                        using Outcome = StatusHttpServer::QualityOutcome;
+                        if (change.outcome == Outcome::Conflict) {
+                            send_and_close(build_status_http_response(
+                                "409 Conflict", "application/json", R"({"error":"session_changed_or_busy"})"));
+                        } else if (change.outcome == Outcome::Unsupported) {
+                            send_and_close(build_status_http_response(
+                                "422 Unprocessable Content", "application/json", R"({"error":"unsupported"})"));
+                        } else {
+                            send_and_close(build_status_http_response(
+                                "202 Accepted", "application/json", R"({"ok":true,"accepted":true})"),
+                                std::move(change.after_response));
+                        }
+                        return;
+                    }
+                    auto result = server_->handle_disconnect(parsed->session_id);
+                    switch (result.outcome) {
+                        case StatusHttpServer::DisconnectOutcome::Disconnected:
+                            send_and_close(
+                                build_status_http_response(
+                                    "200 OK",
+                                    "application/json; charset=utf-8",
+                                    R"({"ok":true,"disconnected":true,"state":"idle"})"),
+                                [after = std::move(result.after_response)](bool) { if (after) after(); });
+                            return;
+                        case StatusHttpServer::DisconnectOutcome::NoActiveSession:
+                        case StatusHttpServer::DisconnectOutcome::SessionMismatch:
+                            send_and_close(build_status_http_response(
+                                "409 Conflict",
+                                "application/json; charset=utf-8",
+                                R"({"ok":false,"error":"session_not_active"})"));
+                            return;
+                        case StatusHttpServer::DisconnectOutcome::NotSupported:
+                            send_and_close(build_status_http_response(
+                                "404 Not Found",
+                                "text/plain; charset=utf-8",
+                                "Not Found"));
+                            return;
+                    }
                 }
 
                 send_and_close(build_status_http_response(
-                    "200 OK",
-                    "application/json; charset=utf-8",
-                    server_->status_json()));
+                    "404 Not Found",
+                    "text/plain; charset=utf-8",
+                    "Not Found"));
             }));
     }
 
-    void send_and_close(std::string response) {
+    void send_and_close(std::string response, std::function<void(bool)> after_write = {}) {
         if (closed_) {
             return;
         }
@@ -232,9 +383,14 @@ private:
         asio::async_write(
             socket_,
             asio::buffer(payload->data(), payload->size()),
-            asio::bind_executor(strand_, [this, self, payload](std::error_code, std::size_t) {
-                close_on_strand();
-            }));
+            asio::bind_executor(
+                strand_,
+                [this, self, payload, after = std::move(after_write)](std::error_code ec, std::size_t) mutable {
+                    close_on_strand();
+                    if (after) {
+                        after(!ec);
+                    }
+                }));
     }
 
     void close_on_strand() {
@@ -262,8 +418,12 @@ StatusHttpServer::StatusHttpServer(
     asio::io_context& io,
     StatusJsonProvider build_status_json,
     std::uint16_t port,
-    std::chrono::milliseconds request_timeout)
+    std::chrono::milliseconds request_timeout,
+    DisconnectHandler on_disconnect,
+    QualityHandler on_quality)
     : build_status_json_(std::move(build_status_json)),
+      on_disconnect_(std::move(on_disconnect)),
+      on_quality_(std::move(on_quality)),
       requested_port_(port),
       request_timeout_(request_timeout),
       acceptor_(io) {}
@@ -393,6 +553,13 @@ std::string StatusHttpServer::status_json() const {
         return build_status_json_();
     }
     return status::serialize_companion_status_json(status::CompanionStatusSnapshot{});
+}
+
+StatusHttpServer::DisconnectResult StatusHttpServer::handle_disconnect(std::string_view session_id) const {
+    if (on_disconnect_) {
+        return on_disconnect_(session_id);
+    }
+    return DisconnectResult{};
 }
 
 void StatusHttpServer::do_accept() {

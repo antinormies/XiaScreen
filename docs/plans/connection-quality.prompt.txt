@@ -1,0 +1,1 @@
+make the android app while checking connection to check according the cable or wifi method. Both method have different setup right? also add the quality picker when connected. pick like 720 or HD, 1080 as FHD, 2K, and 4K if available with cable or specific method

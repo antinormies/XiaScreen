@@ -10,6 +10,8 @@ project(
 option(XIASCREEN_BUILD_PC_BRIDGE "Build the cross-OS pc-bridge (xiascreen) executable" ON)
 option(XIASCREEN_BUILD_TESTS "Build GoogleTest unit tests" ON)
 option(XIASCREEN_ENABLE_SANITIZERS "Enable ASan + UBSan on GCC/Clang" OFF)
+set(XIASCREEN_NATIVE_VIEWER "AUTO" CACHE STRING "Enable native C++20 SDL3 + FFmpeg PC viewer (AUTO, ON, OFF)")
+set_property(CACHE XIASCREEN_NATIVE_VIEWER PROPERTY STRINGS AUTO ON OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

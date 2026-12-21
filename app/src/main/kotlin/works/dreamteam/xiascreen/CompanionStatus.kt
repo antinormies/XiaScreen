@@ -3,9 +3,17 @@ package works.dreamteam.xiascreen
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.longOrNull
 
 internal const val XIASCREEN_APP_ID = "works.dreamteam.xiascreen"
+internal const val XIASCREEN_SESSION_HEADER = "X-XiaScreen-Session"
+internal const val MAX_SESSION_ID_LENGTH = 128
+
+internal fun isValidSessionId(sessionId: String): Boolean =
+    sessionId.isNotEmpty() &&
+        sessionId.length <= MAX_SESSION_ID_LENGTH &&
+        sessionId.all { ch -> ch.code in 0x21..0x7E }
 
 internal data class CompanionStatus(
     val sessionId: String,
@@ -20,6 +28,7 @@ internal data class CompanionStatus(
     val audioPackets: Long,
     val audioBytes: Long,
     val clients: Int,
+    val controls: StreamControls? = null,
 )
 
 internal sealed interface StatusRead {
@@ -29,6 +38,24 @@ internal sealed interface StatusRead {
 
 internal fun interface CompanionStatusSource {
     suspend fun read(): StatusRead
+}
+
+internal sealed interface DisconnectResult {
+    data object Disconnected : DisconnectResult
+    data object NotActive : DisconnectResult
+    data object Unsupported : DisconnectResult
+    data class Failed(val issue: ConnectionIssue) : DisconnectResult
+}
+
+internal fun interface CompanionDisconnectSource {
+    suspend fun disconnect(sessionId: String): DisconnectResult
+}
+
+internal fun parseDisconnectResponse(payload: String) {
+    val json = Json.parseToJsonElement(payload) as? JsonObject
+        ?: throw IllegalArgumentException("Expected a disconnect response object")
+    require(json.requiredBoolean("ok"))
+    require(json.requiredBoolean("disconnected"))
 }
 
 internal fun parseCompanionStatus(payload: String): CompanionStatus {
@@ -50,6 +77,7 @@ internal fun parseCompanionStatus(payload: String): CompanionStatus {
         else -> throw IllegalArgumentException("Unknown transport")
     }
     val sessionId = json.requiredString("sessionId")
+    require(sessionId.isEmpty() || isValidSessionId(sessionId))
     require(state != ConnectionState.STREAMING || sessionId.isNotBlank())
 
     return CompanionStatus(
@@ -65,10 +93,14 @@ internal fun parseCompanionStatus(payload: String): CompanionStatus {
         audioPackets = json.requiredCounter("audioPackets"),
         audioBytes = json.requiredCounter("audioBytes"),
         clients = json.requiredInt("clients"),
+        // Older bridges have no controls. Invalid optional controls must not break diagnostics.
+        controls = (json["controls"] as? JsonObject)?.let {
+            runCatching { it.parseControls(transport) }.getOrNull()
+        },
     )
 }
 
-private fun JsonObject.requiredString(key: String): String {
+internal fun JsonObject.requiredString(key: String): String {
     val value = this[key] as? JsonPrimitive
     require(value != null && value.isString)
     return value.content
@@ -81,7 +113,14 @@ private fun JsonObject.requiredCounter(key: String): Long {
     return number
 }
 
-private fun JsonObject.requiredInt(key: String): Int {
+internal fun JsonObject.requiredBoolean(key: String): Boolean {
+    val primitive = this[key] as? JsonPrimitive
+    val value = primitive?.takeUnless { it.isString }?.booleanOrNull
+    require(value != null)
+    return value
+}
+
+internal fun JsonObject.requiredInt(key: String): Int {
     val value = requiredCounter(key)
     require(value <= Int.MAX_VALUE)
     return value.toInt()

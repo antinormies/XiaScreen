@@ -1,6 +1,6 @@
 #pragma once
 
-#include "session/scrcpy_session.hpp"
+#include "session/stream_controls.hpp"
 #include "xiascreen/protocol/scrcpy_protocol.hpp"
 #include "xiascreen/version.hpp"
 #include "xiascreen/watchdog/session_watchdog.hpp"
@@ -16,6 +16,16 @@ namespace works::dreamteam::xiascreen::status {
 // Fixed phone-facing loopback port mapped via `adb -s SERIAL reverse --no-rebind`.
 inline constexpr std::uint16_t kCompanionStatusRemotePort = 18765;
 inline constexpr std::string_view kCompanionStatusPath = "/status";
+inline constexpr std::string_view kCompanionDisconnectPath = "/disconnect";
+inline constexpr std::string_view kCompanionSessionHeader = "X-XiaScreen-Session";
+
+struct ControlStatus {
+    session::StreamControls capabilities;
+    session::StreamChoice selected;
+    std::uint32_t auto_size;
+    std::uint32_t auto_fps;
+    std::string change;
+};
 
 struct CompanionStatusSnapshot {
     std::string app_id{kAppId};
@@ -31,6 +41,7 @@ struct CompanionStatusSnapshot {
     std::size_t clients = 0;
     std::string video_codec;
     std::string audio_codec;
+    std::optional<ControlStatus> controls;
 };
 
 [[nodiscard]] std::string generate_opaque_session_id();
