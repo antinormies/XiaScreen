@@ -1,14 +1,17 @@
 #include "native/sdl_native_viewer.hpp"
+#include "native/sidebar_state.hpp"
 #include "platform/platform.hpp"
 
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
+#include <string_view>
 
 namespace works::dreamteam::xiascreen::native {
 
@@ -75,6 +78,702 @@ struct SdlAudioStreamDeleter {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(decimals) << value;
     return oss.str();
+}
+
+constexpr std::array<const char*, 4> kListenerActions{"connect", "reconnect", "check", "disconnect"};
+constexpr std::array<const char*, 4> kListenerLabels{"Connect", "Reconnect", "Check connection", "Disconnect"};
+
+constexpr float kSidebarWidth = 320.0f;
+constexpr float kSidebarPad = 14.0f;
+constexpr float kTextCharW = 8.0f;
+constexpr float kTextLineH = 11.0f;
+
+struct Color {
+    Uint8 r = 0;
+    Uint8 g = 0;
+    Uint8 b = 0;
+    Uint8 a = 255;
+};
+
+constexpr Color kColSidebarBg{14, 20, 30};
+constexpr Color kColCard{21, 30, 44};
+constexpr Color kColCardBorder{38, 54, 76};
+constexpr Color kColTrack{9, 14, 22};
+constexpr Color kColText{232, 240, 250};
+constexpr Color kColMuted{150, 168, 194};
+constexpr Color kColFaint{98, 116, 143};
+constexpr Color kColMint{70, 225, 190};
+constexpr Color kColBlue{96, 162, 255};
+constexpr Color kColAmber{255, 189, 92};
+constexpr Color kColError{255, 152, 116};
+
+[[nodiscard]] Color mix_color(Color a, Color b, float t) noexcept {
+    const float clamped = std::clamp(t, 0.0f, 1.0f);
+    const auto blend = [clamped](Uint8 x, Uint8 y) {
+        return static_cast<Uint8>(std::lround(static_cast<float>(x) + (static_cast<float>(y) - static_cast<float>(x)) * clamped));
+    };
+    return Color{blend(a.r, b.r), blend(a.g, b.g), blend(a.b, b.b), a.a};
+}
+
+void set_render_color(SDL_Renderer* renderer, Color color) {
+    SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
+}
+
+void fill_rounded_rect(SDL_Renderer* renderer, const SDL_FRect& rect, float radius, Color color) {
+    if (rect.w <= 0.0f || rect.h <= 0.0f) {
+        return;
+    }
+    const float r = std::clamp(radius, 0.0f, std::min(rect.w, rect.h) * 0.5f);
+    set_render_color(renderer, color);
+    if (r <= 0.5f) {
+        SDL_RenderFillRect(renderer, &rect);
+        return;
+    }
+    const SDL_FRect body{rect.x, rect.y + r, rect.w, rect.h - 2.0f * r};
+    SDL_RenderFillRect(renderer, &body);
+    const SDL_FRect middle{rect.x + r, rect.y, rect.w - 2.0f * r, rect.h};
+    SDL_RenderFillRect(renderer, &middle);
+    const int steps = std::max(1, static_cast<int>(std::ceil(r)));
+    for (int i = 0; i < steps; ++i) {
+        const float dy = r - (static_cast<float>(i) + 0.5f);
+        const float inset = r - std::sqrt(std::max(0.0f, r * r - dy * dy));
+        const SDL_FRect top{rect.x + inset, rect.y + static_cast<float>(i), rect.w - 2.0f * inset, 1.0f};
+        const SDL_FRect bottom{
+            rect.x + inset,
+            rect.y + rect.h - 1.0f - static_cast<float>(i),
+            rect.w - 2.0f * inset,
+            1.0f,
+        };
+        SDL_RenderFillRect(renderer, &top);
+        SDL_RenderFillRect(renderer, &bottom);
+    }
+}
+
+void draw_panel(SDL_Renderer* renderer, const SDL_FRect& rect, float radius, Color fill, Color border) {
+    if (rect.w <= 1.0f || rect.h <= 1.0f) {
+        return;
+    }
+    fill_rounded_rect(renderer, rect, radius, border);
+    const SDL_FRect inner{rect.x + 1.0f, rect.y + 1.0f, rect.w - 2.0f, rect.h - 2.0f};
+    fill_rounded_rect(renderer, inner, std::max(0.0f, radius - 1.0f), fill);
+}
+
+[[nodiscard]] float text_width(std::string_view text, float scale = 1.0f) noexcept {
+    return static_cast<float>(text.size()) * kTextCharW * scale;
+}
+
+void draw_text(
+    SDL_Renderer* renderer,
+    float x,
+    float y,
+    std::string_view text,
+    Color color,
+    float scale = 1.0f) {
+    if (text.empty() || scale <= 0.0f) {
+        return;
+    }
+    const std::string owned(text);
+    set_render_color(renderer, color);
+    if (scale == 1.0f) {
+        SDL_RenderDebugText(renderer, x, y, owned.c_str());
+        return;
+    }
+    float old_x = 1.0f;
+    float old_y = 1.0f;
+    SDL_GetRenderScale(renderer, &old_x, &old_y);
+    SDL_SetRenderScale(renderer, old_x * scale, old_y * scale);
+    SDL_RenderDebugText(renderer, x / scale, y / scale, owned.c_str());
+    SDL_SetRenderScale(renderer, old_x, old_y);
+}
+
+void draw_text_right(
+    SDL_Renderer* renderer,
+    float right_x,
+    float y,
+    std::string_view text,
+    Color color,
+    float scale = 1.0f) {
+    draw_text(renderer, right_x - text_width(text, scale), y, text, color, scale);
+}
+
+[[nodiscard]] std::string fit_text(std::string_view text, float max_width) {
+    if (max_width < kTextCharW) {
+        return {};
+    }
+    const std::size_t max_chars = static_cast<std::size_t>(max_width / kTextCharW);
+    if (text.size() <= max_chars) {
+        return std::string(text);
+    }
+    if (max_chars <= 2U) {
+        return std::string(text.substr(0U, max_chars));
+    }
+    return std::string(text.substr(0U, max_chars - 2U)) + "..";
+}
+
+[[nodiscard]] std::vector<std::string> wrap_text(std::string_view text, float max_width) {
+    const std::size_t max_chars = std::max<std::size_t>(
+        1U, static_cast<std::size_t>(std::max(0.0f, max_width) / kTextCharW));
+    std::vector<std::string> lines;
+    std::string_view remaining = text;
+    while (!remaining.empty()) {
+        if (remaining.front() == '\n') {
+            lines.emplace_back();
+            remaining.remove_prefix(1U);
+            continue;
+        }
+        if (remaining.front() == '\r') {
+            remaining.remove_prefix(1U);
+            continue;
+        }
+        const std::size_t limit = std::min(remaining.size(), max_chars);
+        std::size_t break_pos = limit;
+        if (limit < remaining.size()) {
+            for (std::size_t i = limit; i > 0U; --i) {
+                const char ch = remaining[i - 1U];
+                if (ch == ' ' || ch == '\n') {
+                    break_pos = i;
+                    break;
+                }
+            }
+        } else {
+            const std::size_t newline = remaining.find('\n');
+            if (newline != std::string_view::npos) {
+                break_pos = newline;
+            }
+        }
+        std::string line(remaining.substr(0U, break_pos));
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) {
+            line.pop_back();
+        }
+        if (!line.empty() || lines.empty()) {
+            lines.push_back(std::move(line));
+        }
+        remaining.remove_prefix(break_pos);
+        while (!remaining.empty() && (remaining.front() == ' ' || remaining.front() == '\t')) {
+            remaining.remove_prefix(1U);
+        }
+        if (!remaining.empty() && remaining.front() == '\n') {
+            remaining.remove_prefix(1U);
+        }
+    }
+    return lines;
+}
+
+struct SidebarGeometry {
+    bool visible = false;
+    float x = 0.0f;
+    float w = 0.0f;
+    float content_w = 0.0f;
+    std::array<SDL_FRect, 4> buttons{};
+};
+
+std::array<SDL_FRect, 4> layout_sidebar_buttons(float sidebar_x, float sidebar_w, float height) {
+    const bool compact = height < 380.0f;
+    const float pad = compact ? 10.0f : kSidebarPad;
+    const float gap = compact ? 6.0f : 8.0f;
+    const float button_h = compact ? 26.0f : 30.0f;
+    const float inner_w = std::max(40.0f, sidebar_w - pad * 2.0f);
+    const bool single_col = inner_w < 164.0f;
+    const int rows = single_col ? 4 : 2;
+    const float button_w = single_col ? inner_w : (inner_w - gap) * 0.5f;
+    const float total_h =
+        static_cast<float>(rows) * button_h + static_cast<float>(rows - 1) * gap;
+    const float top = std::max(4.0f, height - pad - total_h);
+    std::array<SDL_FRect, 4> rects{};
+    for (std::size_t i = 0; i < rects.size(); ++i) {
+        const int col = single_col ? 0 : static_cast<int>(i % 2U);
+        const int row = single_col ? static_cast<int>(i) : static_cast<int>(i / 2U);
+        rects[i] = SDL_FRect{
+            sidebar_x + pad + static_cast<float>(col) * (button_w + gap),
+            top + static_cast<float>(row) * (button_h + gap),
+            button_w,
+            button_h,
+        };
+    }
+    return rects;
+}
+
+[[nodiscard]] SidebarGeometry compute_sidebar_geometry(int out_w, int out_h, bool show_sidebar) {
+    SidebarGeometry geometry;
+    const float ow = static_cast<float>(std::max(0, out_w));
+    const float oh = static_cast<float>(std::max(0, out_h));
+    geometry.visible = show_sidebar && ow > 0.0f;
+    geometry.w = geometry.visible ? std::min(kSidebarWidth, ow) : 0.0f;
+    geometry.x = ow - geometry.w;
+    geometry.content_w = ow - geometry.w;
+    if (geometry.visible) {
+        geometry.buttons = layout_sidebar_buttons(geometry.x, geometry.w, oh);
+    }
+    return geometry;
+}
+
+int hit_test_listener_controls(
+    const std::array<SDL_FRect, 4>& rects,
+    const std::array<bool, 4>& enabled,
+    float x,
+    float y) {
+    for (std::size_t i = 0; i < rects.size(); ++i) {
+        if (!enabled[i]) {
+            continue;
+        }
+        const SDL_FRect& r = rects[i];
+        if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+struct SidebarModel {
+    std::string state;
+    std::string device;
+    std::string transport;
+    std::string message;
+    NativeStatsSnapshot snap;
+    bool live = false;
+    bool has_listener = false;
+    bool smoothing_active = false;
+    std::uint32_t wifi_buffer_ms = 0;
+};
+
+struct StatusStyle {
+    std::string label;
+    Color color;
+};
+
+[[nodiscard]] StatusStyle status_style(std::string_view state, std::string_view message) {
+    std::string label = status_label(state, message);
+    Color color = kColMuted;
+    if (label == "LIVE") {
+        color = kColMint;
+    } else if (label == "PAIRING" || label == "RECONNECTING" || label == "DISCONNECTED") {
+        color = kColAmber;
+    } else if (label == "CONNECTING" || label == "LISTENING" || label == "WAITING") {
+        color = kColBlue;
+    } else if (label == "ERROR") {
+        color = kColError;
+    }
+    return StatusStyle{std::move(label), color};
+}
+
+struct LinkStyle {
+    std::string label;
+    Color color;
+};
+
+[[nodiscard]] LinkStyle link_style(std::string_view transport) {
+    if (transport == "usb") return LinkStyle{"USB", kColBlue};
+    if (transport == "wifi") return LinkStyle{"WI-FI", kColMint};
+    if (transport.empty()) return LinkStyle{"", kColFaint};
+    return LinkStyle{ascii_upper(transport), kColMuted};
+}
+
+void draw_section_heading(
+    SDL_Renderer* renderer,
+    float x,
+    float y,
+    float width,
+    std::string_view label,
+    Color accent,
+    std::string_view hint = {}) {
+    set_render_color(renderer, accent);
+    const SDL_FRect bar{x, y + 1.0f, 3.0f, 7.0f};
+    SDL_RenderFillRect(renderer, &bar);
+    draw_text(renderer, x + 9.0f, y, label, kColText, 1.0f);
+    if (!hint.empty()) {
+        draw_text_right(renderer, x + width, y, hint, kColFaint, 1.0f);
+    }
+}
+
+void draw_metric_tile(
+    SDL_Renderer* renderer,
+    const SDL_FRect& tile,
+    std::string_view label,
+    std::string_view value,
+    float fraction,
+    Color accent,
+    bool compact) {
+    draw_panel(renderer, tile, 8.0f, kColCard, kColCardBorder);
+    if (tile.h > 20.0f) {
+        set_render_color(renderer, accent);
+        const SDL_FRect stripe{tile.x + 1.0f, tile.y + 10.0f, 3.0f, tile.h - 20.0f};
+        SDL_RenderFillRect(renderer, &stripe);
+    }
+    draw_text(renderer, tile.x + 11.0f, tile.y + 8.0f, fit_text(label, tile.w - 20.0f), kColMuted, 1.0f);
+
+    float value_scale = compact ? 2.0f : 3.0f;
+    const float value_avail_w = std::max(10.0f, tile.w - 20.0f);
+    while (value_scale > 1.0f && text_width(value, value_scale) > value_avail_w) {
+        value_scale -= 1.0f;
+    }
+    const Color value_color = mix_color(accent, Color{255, 255, 255}, 0.35f);
+    draw_text(renderer, tile.x + 10.0f, tile.y + (compact ? 19.0f : 23.0f), value, value_color, value_scale);
+
+    const float bar_x = tile.x + 10.0f;
+    const float bar_w = std::max(10.0f, tile.w - 20.0f);
+    const float bar_y = tile.y + tile.h - 11.0f;
+    const float bar_h = 4.0f;
+    fill_rounded_rect(renderer, SDL_FRect{bar_x, bar_y, bar_w, bar_h}, 2.0f, kColTrack);
+    const float clamped = std::clamp(fraction, 0.0f, 1.0f);
+    if (clamped > 0.0f) {
+        const float fill_w = std::clamp(bar_w * clamped, 2.0f, bar_w);
+        fill_rounded_rect(renderer, SDL_FRect{bar_x, bar_y, fill_w, bar_h}, 2.0f, accent);
+    }
+}
+
+void draw_sidebar_button(
+    SDL_Renderer* renderer,
+    const SDL_FRect& rect,
+    const char* label,
+    Color accent,
+    bool enabled) {
+    const Color fill = enabled ? mix_color(kColCard, accent, 0.24f) : mix_color(kColCard, kColSidebarBg, 0.22f);
+    const Color border = enabled ? mix_color(kColCardBorder, accent, 0.72f)
+                                 : mix_color(kColCardBorder, kColCard, 0.35f);
+    const Color text_color = enabled ? mix_color(accent, Color{255, 255, 255}, 0.62f) : kColFaint;
+    draw_panel(renderer, rect, 6.0f, fill, border);
+    const std::string shown = fit_text(label, rect.w - 8.0f);
+    const float tx = rect.x + std::max(4.0f, (rect.w - text_width(shown)) * 0.5f);
+    const float ty = rect.y + std::max(0.0f, (rect.h - 8.0f) * 0.5f);
+    draw_text(renderer, tx, ty, shown, text_color, 1.0f);
+}
+
+void draw_sidebar_content(
+    SDL_Renderer* renderer,
+    float ox,
+    float width,
+    float height,
+    const SidebarModel& model) {
+    if (width <= 0.0f || height <= 0.0f) {
+        return;
+    }
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    set_render_color(renderer, kColSidebarBg);
+    const SDL_FRect background{ox, 0.0f, width, height};
+    SDL_RenderFillRect(renderer, &background);
+    set_render_color(renderer, kColCardBorder);
+    const SDL_FRect divider{ox, 0.0f, 1.0f, height};
+    SDL_RenderFillRect(renderer, &divider);
+
+    const bool compact = height < 380.0f;
+    const float pad = compact ? 10.0f : kSidebarPad;
+    const float inner_x = ox + pad;
+    const float inner_w = std::max(40.0f, width - pad * 2.0f);
+    const auto buttons = layout_sidebar_buttons(ox, width, height);
+
+    const float controls_label_y = buttons[0].y - (compact ? 13.0f : 16.0f);
+    const float panel_y = controls_label_y - (compact ? 4.0f : 6.0f);
+    const float panel_bottom = height - std::max(4.0f, pad - 6.0f);
+    const float content_bottom = std::max(0.0f, panel_y - (compact ? 6.0f : 8.0f));
+
+    float y = compact ? 8.0f : 14.0f;
+    draw_text(renderer, inner_x, y, "Xia", kColText, 2.0f);
+    draw_text(renderer, inner_x + 3.0f * kTextCharW * 2.0f, y, "Screen", kColMint, 2.0f);
+    if (!compact) {
+        draw_text(renderer, inner_x, y + 20.0f, "NATIVE PC RECEIVER", kColMuted, 1.0f);
+    }
+    const float rule_y = compact ? (y + 19.0f) : (y + 32.0f);
+    set_render_color(renderer, kColCardBorder);
+    const SDL_FRect rule{inner_x, rule_y, inner_w, 1.0f};
+    SDL_RenderFillRect(renderer, &rule);
+    set_render_color(renderer, kColMint);
+    const SDL_FRect rule_accent{inner_x, rule_y, std::min(34.0f, inner_w), 2.0f};
+    SDL_RenderFillRect(renderer, &rule_accent);
+    y = rule_y + 9.0f;
+
+    // Session status card.
+    {
+        const StatusStyle status = status_style(model.state, model.message);
+        const LinkStyle link = link_style(model.transport);
+        const float card_pad = 10.0f;
+        const float wrap_w = std::max(40.0f, inner_w - card_pad * 2.0f);
+        const auto lines = wrap_text(model.message, wrap_w);
+        const float available = std::max(0.0f, content_bottom - y);
+        const std::size_t max_lines =
+            (available >= 38.0f) ? static_cast<std::size_t>((available - 38.0f) / kTextLineH) : 0U;
+        const std::size_t line_count = std::min(lines.size(), max_lines);
+        const bool truncated = line_count < lines.size();
+        if (available >= 24.0f) {
+            const float card_h = std::min(available, 38.0f + static_cast<float>(line_count) * kTextLineH);
+            const SDL_FRect card{inner_x, y, inner_w, card_h};
+            draw_panel(renderer, card, 7.0f, kColCard, kColCardBorder);
+            if (card_h > 16.0f) {
+                set_render_color(renderer, status.color);
+                const SDL_FRect stripe{inner_x + 1.0f, y + 8.0f, 3.0f, card_h - 16.0f};
+                SDL_RenderFillRect(renderer, &stripe);
+            }
+
+            const float badge_y = y + 7.0f;
+            const float badge_w = text_width(status.label) + 14.0f;
+            fill_rounded_rect(
+                renderer,
+                SDL_FRect{inner_x + card_pad, badge_y, badge_w, 14.0f},
+                4.0f,
+                mix_color(kColCard, status.color, 0.26f));
+            draw_text(renderer, inner_x + card_pad + 7.0f, badge_y + 3.0f, status.label, status.color, 1.0f);
+            if (!link.label.empty()) {
+                draw_text_right(
+                    renderer,
+                    inner_x + inner_w - card_pad,
+                    badge_y + 3.0f,
+                    link.label,
+                    link.color,
+                    1.0f);
+            }
+
+            if (y + 29.0f <= y + card_h) {
+                const std::string device_text = !model.device.empty() ? model.device
+                    : model.state == "disconnected" ? "Listener off"
+                    : model.state == "error" ? "Listener unavailable"
+                    : (model.state.empty() || model.state == "idle") ? "Waiting for phone"
+                    : "No phone connected";
+                const Color device_color = model.device.empty() ? kColMuted : kColText;
+                draw_text(
+                    renderer,
+                    inner_x + card_pad,
+                    y + 23.0f,
+                    fit_text(device_text, wrap_w),
+                    device_color,
+                    1.0f);
+            }
+
+            const bool pairing = is_pairing_message(model.message);
+            const Color msg_color = (model.state == "error")
+                                        ? kColError
+                                        : (pairing ? kColAmber : Color{178, 195, 218});
+            for (std::size_t i = 0; i < line_count; ++i) {
+                std::string line = lines[i];
+                const bool last_line = (i + 1U == line_count) && truncated;
+                if (last_line) {
+                    line = fit_text(line + "...", wrap_w);
+                }
+                draw_text(
+                    renderer,
+                    inner_x + card_pad,
+                    y + 35.0f + static_cast<float>(i) * kTextLineH,
+                    line,
+                    msg_color,
+                    1.0f);
+            }
+            y += card_h + (compact ? 8.0f : 11.0f);
+        }
+    }
+
+    const auto& snap = model.snap;
+    const bool has_stream_ui = model.live || snap.has_ingress_rate || snap.has_display_rate ||
+                               model.state == "streaming";
+    constexpr float kSectionHeadingH = 14.0f;
+    if (!has_stream_ui) {
+        const bool waiting_state =
+            model.state.empty() || model.state == "idle" || model.state == "connecting";
+        if (waiting_state && y + kSectionHeadingH + 4.0f <= content_bottom) {
+            draw_section_heading(renderer, inner_x, y, inner_w, "LIVE STATS", kColMint);
+            y += kSectionHeadingH;
+            const std::string hint = is_pairing_message(model.message)
+                ? "Approve the pairing request to start the stream."
+                : "FPS, bitrate and stream details appear here once sharing starts.";
+            const auto hint_lines = wrap_text(hint, std::max(20.0f, inner_w - 20.0f));
+            const std::size_t fit_lines =
+                y < content_bottom ? static_cast<std::size_t>((content_bottom - y) / kTextLineH) : 0U;
+            const std::size_t shown_lines = std::min(hint_lines.size(), fit_lines);
+            if (shown_lines > 0U) {
+                const float card_h = static_cast<float>(shown_lines) * kTextLineH + 12.0f;
+                draw_panel(renderer, SDL_FRect{inner_x, y, inner_w, card_h}, 7.0f, kColCard, kColCardBorder);
+                for (std::size_t i = 0; i < shown_lines; ++i) {
+                    draw_text(
+                        renderer,
+                        inner_x + 10.0f,
+                        y + 6.0f + static_cast<float>(i) * kTextLineH,
+                        hint_lines[i],
+                        kColMuted,
+                        1.0f);
+                }
+            }
+        }
+    }
+
+    // Performance section: real measured FPS / bitrate and miniature gauges.
+    if (has_stream_ui && y + kSectionHeadingH <= content_bottom) {
+        draw_section_heading(renderer, inner_x, y, inner_w, "PERFORMANCE", kColMint);
+        y += kSectionHeadingH;
+        const float tile_h = compact ? 58.0f : 68.0f;
+        const float tile_gap = 8.0f;
+        const float tile_w = std::max(40.0f, (inner_w - tile_gap) * 0.5f);
+        if (y + tile_h <= content_bottom) {
+            const bool has_video = snap.has_ingress_rate || snap.has_display_rate || model.live;
+            const std::string fps_value =
+                snap.has_display_rate ? format_fixed(snap.displayed_fps, 1) : "--";
+            const float fps_fraction =
+                snap.has_display_rate ? static_cast<float>(snap.displayed_fps / 60.0) : 0.0f;
+            const std::string mbps_value = snap.has_ingress_rate
+                                               ? format_fixed(
+                                                     snap.incoming_mbps,
+                                                     snap.incoming_mbps >= 100.0 ? 1 : 2)
+                                               : "--";
+            const float mbps_fraction =
+                snap.has_ingress_rate ? static_cast<float>(snap.incoming_mbps / 50.0) : 0.0f;
+
+            draw_metric_tile(
+                renderer,
+                SDL_FRect{inner_x, y, tile_w, tile_h},
+                "DISPLAY FPS",
+                fps_value,
+                fps_fraction,
+                kColMint,
+                compact);
+            draw_metric_tile(
+                renderer,
+                SDL_FRect{inner_x + tile_w + tile_gap, y, tile_w, tile_h},
+                "BITRATE Mbps",
+                mbps_value,
+                mbps_fraction,
+                kColBlue,
+                compact);
+            y += tile_h + 8.0f;
+
+            if (y + 11.0f <= content_bottom) {
+                const std::string ingress = snap.has_ingress_rate ? format_fixed(snap.ingress_fps, 1) : "--";
+                const std::string decoded = snap.has_ingress_rate ? format_fixed(snap.decoded_fps, 1) : "--";
+                const std::string skipped = snap.has_display_rate ? format_fixed(snap.skipped_fps, 1) : "--";
+                const std::string pipeline =
+                    "IN " + ingress + "  DEC " + decoded + "  SKIP " + skipped;
+                draw_text(renderer, inner_x, y, fit_text(pipeline, inner_w), kColMuted, 1.0f);
+                y += 13.0f;
+            }
+
+            const float row_h = height >= 570.0f ? 24.0f : compact ? 14.0f : 16.0f;
+            const auto draw_meter_row = [&](std::string_view label,
+                                            const std::string& value,
+                                            float fraction,
+                                            Color color) {
+                if (y + row_h > content_bottom) {
+                    return;
+                }
+                draw_text(renderer, inner_x, y, label, kColMuted, 1.0f);
+                draw_text_right(renderer, inner_x + inner_w, y, fit_text(value, inner_w * 0.62f), kColText, 1.0f);
+                const SDL_FRect track{inner_x, y + 9.0f, inner_w, 3.0f};
+                fill_rounded_rect(renderer, track, 1.5f, kColTrack);
+                const float clamped = std::clamp(fraction, 0.0f, 1.0f);
+                if (clamped > 0.0f) {
+                    const float fill_w = std::clamp(inner_w * clamped, 2.0f, inner_w);
+                    fill_rounded_rect(renderer, SDL_FRect{inner_x, y + 9.0f, fill_w, 3.0f}, 1.5f, color);
+                }
+                y += row_h;
+            };
+
+            const std::string decode_value =
+                (has_video && snap.avg_decode_ms > 0.0) ? (format_fixed(snap.avg_decode_ms, 2) + " ms") : "--";
+            draw_meter_row(
+                "DECODE",
+                decode_value,
+                static_cast<float>(snap.avg_decode_ms / 20.0),
+                kColAmber);
+
+            const std::string queue_value =
+                has_video ? (std::to_string(snap.video_queue_depth) + " queued") : "--";
+            draw_meter_row(
+                "QUEUE",
+                queue_value,
+                static_cast<float>(snap.video_queue_depth) / 30.0f,
+                kColBlue);
+
+            std::string audio_value = snap.audio_state == AudioOutputState::Waiting
+                                          ? std::string("--")
+                                          : std::string(to_string(snap.audio_state));
+            if (snap.audio_buffered_ms > 0U || snap.audio_state == AudioOutputState::Playing ||
+                snap.audio_state == AudioOutputState::Quiet) {
+                audio_value += "  " + std::to_string(snap.audio_buffered_ms) + " ms";
+            }
+            draw_meter_row(
+                "AUDIO",
+                audio_value,
+                static_cast<float>(snap.audio_buffered_ms) / 200.0f,
+                kColMint);
+        }
+    }
+
+    // Stream details.
+    if (has_stream_ui && y + kSectionHeadingH + 11.0f <= content_bottom) {
+        draw_section_heading(renderer, inner_x, y, inner_w, "STREAM", kColBlue);
+        y += kSectionHeadingH;
+        const auto draw_detail_row = [&](std::string_view label, std::string_view value) {
+            if (y + 11.0f > content_bottom) {
+                return false;
+            }
+            draw_text(renderer, inner_x, y, label, kColMuted, 1.0f);
+            const float max_value_w = inner_w - text_width(label) - 12.0f;
+            draw_text_right(
+                renderer,
+                inner_x + inner_w,
+                y,
+                fit_text(value, max_value_w),
+                kColText,
+                1.0f);
+            y += height >= 570.0f ? 17.0f : 11.0f;
+            return true;
+        };
+        const std::string resolution =
+            (snap.width > 0U && snap.height > 0U)
+                ? (std::to_string(snap.width) + "x" + std::to_string(snap.height))
+                : "--";
+        const std::string codec = format_codec_label(snap.video_codec);
+        const std::string link_value = link_style(model.transport).label.empty()
+                                           ? std::string("--")
+                                           : link_style(model.transport).label;
+        const std::string decoder = format_decoder_label(snap.decoder_backend);
+        const std::string renderer_name = format_renderer_label(snap.renderer_name);
+
+        if (draw_detail_row("Resolution", resolution) &&
+            draw_detail_row("Codec", codec) &&
+            draw_detail_row("Link", link_value) &&
+            draw_detail_row("Decoder", decoder) &&
+            draw_detail_row("Renderer", renderer_name)) {
+            if (model.smoothing_active) {
+                draw_detail_row("Wi-Fi buffer", std::to_string(model.wifi_buffer_ms) + " ms");
+            }
+        }
+    }
+
+    if (y + 42.0f <= content_bottom || !model.has_listener) {
+        const float keys_y = model.has_listener ? content_bottom - 38.0f : panel_y;
+        draw_section_heading(renderer, inner_x, keys_y, inner_w, "SHORTCUTS", kColBlue);
+        draw_text(renderer, inner_x, keys_y + 14.0f, "F3 Sidebar   M Mute   F11 Fullscreen", kColMuted);
+        draw_text(renderer, inner_x, keys_y + 27.0f,
+                  is_pairing_message(model.message) ? "Alt+Y Approve    Alt+N Reject"
+                                                    : "Alt+O Screen power    Alt+W Wi-Fi",
+                  kColMuted);
+    }
+    if (!model.has_listener) return;
+
+    // Controls panel pinned to the bottom so essential buttons stay usable at small heights.
+    if (panel_bottom > panel_y + 4.0f) {
+        draw_panel(
+            renderer,
+            SDL_FRect{inner_x - 6.0f, panel_y, inner_w + 12.0f, panel_bottom - panel_y},
+            8.0f,
+            kColCard,
+            kColCardBorder);
+    }
+    draw_section_heading(
+        renderer,
+        inner_x,
+        controls_label_y,
+        inner_w,
+        "CONTROLS",
+        kColMint,
+        "Alt+C/R/K/D");
+
+    const std::array<Color, 4> button_accents{kColMint, kColBlue, kColBlue, kColAmber};
+    const std::array<bool, 4> button_enabled =
+        listener_control_states(model.state, model.has_listener);
+    for (std::size_t i = 0; i < buttons.size(); ++i) {
+        draw_sidebar_button(
+            renderer,
+            buttons[i],
+            kListenerLabels[i],
+            button_accents[i],
+            button_enabled[i]);
+    }
 }
 
 } // namespace
@@ -150,7 +849,7 @@ void SdlNativeViewer::on_session_status(
     {
         std::lock_guard<std::mutex> lock(status_mutex_);
         status_state_.assign(state);
-        if (!device_name.empty() || state == "idle" || state == "reconnecting") {
+        if (!device_name.empty() || state == "idle" || state == "disconnected" || state == "reconnecting") {
             status_device_.assign(device_name);
         }
         status_transport_.assign(transport);
@@ -557,7 +1256,9 @@ void SdlNativeViewer::fit_window_to_aspect(SDL_Window* window, int content_w, in
         return;
     }
 
-    int target_w = content_w;
+    const double sidebar_w =
+        show_hud_.load(std::memory_order_relaxed) ? static_cast<double>(kSidebarWidth) : 0.0;
+    int target_w = content_w + static_cast<int>(std::lround(sidebar_w));
     int target_h = content_h;
 
     SDL_Rect usable{};
@@ -565,10 +1266,14 @@ void SdlNativeViewer::fit_window_to_aspect(SDL_Window* window, int content_w, in
     if (display != 0U && SDL_GetDisplayUsableBounds(display, &usable)) {
         const int max_w = std::max(320, usable.w - 80);
         const int max_h = std::max(240, usable.h - 96);
-        const double scale_w = static_cast<double>(max_w) / static_cast<double>(content_w);
+        const double avail_content_w = std::max(160.0, static_cast<double>(max_w) - sidebar_w);
+        const double scale_w = avail_content_w / static_cast<double>(content_w);
         const double scale_h = static_cast<double>(max_h) / static_cast<double>(content_h);
         const double scale = std::min({1.0, scale_w, scale_h});
-        target_w = std::max(320, static_cast<int>(std::lround(static_cast<double>(content_w) * scale)));
+        target_w = std::max(
+            320,
+            static_cast<int>(std::lround(static_cast<double>(content_w) * scale + sidebar_w)));
+        target_w = std::min(target_w, max_w);
         target_h = std::max(240, static_cast<int>(std::lround(static_cast<double>(content_h) * scale)));
     }
 
@@ -702,8 +1407,30 @@ void SdlNativeViewer::handle_sdl_events(
             const bool alt = (ev.key.mod & SDL_KMOD_ALT) != 0U;
             const bool ctrl = (ev.key.mod & SDL_KMOD_CTRL) != 0U;
 
+            if (alt && callbacks_.on_listener_action) {
+                std::size_t action_index = kListenerActions.size();
+                switch (ev.key.key) {
+                case SDLK_C: action_index = 0; break;
+                case SDLK_R: action_index = 1; break;
+                case SDLK_K: action_index = 2; break;
+                case SDLK_D: action_index = 3; break;
+                default: break;
+                }
+                if (action_index < kListenerActions.size()) {
+                    std::string state;
+                    {
+                        std::lock_guard<std::mutex> lock(status_mutex_);
+                        state = status_state_;
+                    }
+                    if (listener_action_enabled(state, action_index, true)) {
+                        callbacks_.on_listener_action(kListenerActions[action_index]);
+                    }
+                    continue;
+                }
+            }
             if (ev.key.key == SDLK_F3) {
                 show_hud_.store(!show_hud_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+                sidebar_cache_valid_ = false;
                 needs_redraw = true;
             } else if (ev.key.key == SDLK_F11 || (alt && ev.key.key == SDLK_RETURN)) {
                 const bool is_fs = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0U;
@@ -746,23 +1473,53 @@ void SdlNativeViewer::handle_sdl_events(
 
         if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
             SDL_ConvertEventToRenderCoordinates(renderer, &ev);
+            int out_w = 0;
+            int out_h = 0;
+            SDL_GetRenderOutputSize(renderer, &out_w, &out_h);
+            const SidebarGeometry sidebar =
+                compute_sidebar_geometry(out_w, out_h, show_hud_.load(std::memory_order_relaxed));
+            const float mx = ev.button.x;
+            const float my = ev.button.y;
+            const bool in_sidebar = sidebar.visible && mx >= sidebar.x && mx <= sidebar.x + sidebar.w;
+
+            if (ev.button.button == SDL_BUTTON_LEFT && in_sidebar) {
+                if (callbacks_.on_listener_action) {
+                    std::string state;
+                    {
+                        std::lock_guard<std::mutex> lock(status_mutex_);
+                        state = status_state_;
+                    }
+                    const std::array<bool, 4> enabled = listener_control_states(state, true);
+                    const int hit = hit_test_listener_controls(sidebar.buttons, enabled, mx, my);
+                    if (hit >= 0) {
+                        callbacks_.on_listener_action(kListenerActions[static_cast<std::size_t>(hit)]);
+                    }
+                }
+                continue;
+            }
             if (ev.button.button == SDL_BUTTON_RIGHT) {
-                if (callbacks_.on_back) {
+                if (!in_sidebar && callbacks_.on_back) {
                     callbacks_.on_back();
                 }
                 continue;
             }
             if (ev.button.button == SDL_BUTTON_MIDDLE) {
-                if (callbacks_.on_keycode) {
+                if (!in_sidebar && callbacks_.on_keycode) {
                     callbacks_.on_keycode(3); // KEYCODE_HOME
                 }
                 continue;
             }
-            if (ev.button.button == SDL_BUTTON_LEFT && current_video_w_ > 0U && current_video_h_ > 0U) {
+            if (ev.button.button == SDL_BUTTON_LEFT && has_drawn_frame_ && current_video_w_ > 0U &&
+                current_video_h_ > 0U && sidebar.content_w > 0.0f) {
+                const ViewportRect viewport = compute_letterbox_rect(
+                    sidebar.content_w,
+                    static_cast<float>(out_h),
+                    current_video_w_,
+                    current_video_h_);
                 const auto pt = map_window_to_device(
-                    ev.button.x,
-                    ev.button.y,
-                    last_dst_rect_,
+                    mx,
+                    my,
+                    viewport,
                     current_video_w_,
                     current_video_h_,
                     false);
@@ -786,10 +1543,27 @@ void SdlNativeViewer::handle_sdl_events(
 
         if (ev.type == SDL_EVENT_MOUSE_MOTION && pointer_down_) {
             SDL_ConvertEventToRenderCoordinates(renderer, &ev);
+            int out_w = 0;
+            int out_h = 0;
+            SDL_GetRenderOutputSize(renderer, &out_w, &out_h);
+            const SidebarGeometry sidebar =
+                compute_sidebar_geometry(out_w, out_h, show_hud_.load(std::memory_order_relaxed));
+            if (sidebar.visible && ev.motion.x >= sidebar.x) {
+                continue; // Sidebar is never a touch surface.
+            }
+            if (!has_drawn_frame_ || current_video_w_ == 0U || current_video_h_ == 0U ||
+                sidebar.content_w <= 0.0f) {
+                continue;
+            }
+            const ViewportRect viewport = compute_letterbox_rect(
+                sidebar.content_w,
+                static_cast<float>(out_h),
+                current_video_w_,
+                current_video_h_);
             const auto pt = map_window_to_device(
                 ev.motion.x,
                 ev.motion.y,
-                last_dst_rect_,
+                viewport,
                 current_video_w_,
                 current_video_h_,
                 true);
@@ -812,10 +1586,26 @@ void SdlNativeViewer::handle_sdl_events(
         if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT && pointer_down_) {
             pointer_down_ = false;
             SDL_ConvertEventToRenderCoordinates(renderer, &ev);
+            int out_w = 0;
+            int out_h = 0;
+            SDL_GetRenderOutputSize(renderer, &out_w, &out_h);
+            const SidebarGeometry sidebar =
+                compute_sidebar_geometry(out_w, out_h, show_hud_.load(std::memory_order_relaxed));
+            // Complete a drag started on the video even if it ended over the sidebar.
+            // map_window_to_device clamps the release to the video edge below.
+            if (!has_drawn_frame_ || current_video_w_ == 0U || current_video_h_ == 0U ||
+                sidebar.content_w <= 0.0f) {
+                continue;
+            }
+            const ViewportRect viewport = compute_letterbox_rect(
+                sidebar.content_w,
+                static_cast<float>(out_h),
+                current_video_w_,
+                current_video_h_);
             const auto pt = map_window_to_device(
                 ev.button.x,
                 ev.button.y,
-                last_dst_rect_,
+                viewport,
                 current_video_w_,
                 current_video_h_,
                 true);
@@ -835,12 +1625,29 @@ void SdlNativeViewer::handle_sdl_events(
             continue;
         }
 
-        if (ev.type == SDL_EVENT_MOUSE_WHEEL && current_video_w_ > 0U && current_video_h_ > 0U) {
+        if (ev.type == SDL_EVENT_MOUSE_WHEEL && has_drawn_frame_ && current_video_w_ > 0U &&
+            current_video_h_ > 0U) {
             SDL_ConvertEventToRenderCoordinates(renderer, &ev);
+            int out_w = 0;
+            int out_h = 0;
+            SDL_GetRenderOutputSize(renderer, &out_w, &out_h);
+            const SidebarGeometry sidebar =
+                compute_sidebar_geometry(out_w, out_h, show_hud_.load(std::memory_order_relaxed));
+            if (sidebar.visible && ev.wheel.mouse_x >= sidebar.x) {
+                continue; // No phone scroll from sidebar.
+            }
+            if (sidebar.content_w <= 0.0f) {
+                continue;
+            }
+            const ViewportRect viewport = compute_letterbox_rect(
+                sidebar.content_w,
+                static_cast<float>(out_h),
+                current_video_w_,
+                current_video_h_);
             const auto pt = map_window_to_device(
                 ev.wheel.mouse_x,
                 ev.wheel.mouse_y,
-                last_dst_rect_,
+                viewport,
                 current_video_w_,
                 current_video_h_,
                 false);
@@ -860,93 +1667,6 @@ void SdlNativeViewer::handle_sdl_events(
     } while (SDL_PollEvent(&ev));
 }
 
-void SdlNativeViewer::render_standby(SDL_Renderer* renderer, int out_w, int out_h) {
-    std::string state;
-    std::string message;
-    {
-        std::lock_guard<std::mutex> lock(status_mutex_);
-        state = status_state_;
-        message = status_message_;
-    }
-
-    const float cx = std::max(24.0f, static_cast<float>(out_w) * 0.5f - 240.0f);
-    const float cy = std::max(40.0f, static_cast<float>(out_h) * 0.5f - 36.0f);
-
-    SDL_SetRenderDrawColor(renderer, 238, 242, 248, 255);
-    const std::string title =
-        (state == "reconnecting") ? "XiaScreen Native - Reconnecting..."
-        : (state == "connecting" || state == "streaming") ? "XiaScreen Native - Waiting for first frame..."
-                                                          : "XiaScreen Native - Listening";
-    SDL_RenderDebugText(renderer, cx, cy, title.c_str());
-
-    SDL_SetRenderDrawColor(renderer, 168, 183, 206, 255);
-    SDL_RenderDebugText(renderer, cx, cy + 20.0f, message.c_str());
-    SDL_RenderDebugText(
-        renderer,
-        cx,
-        cy + 44.0f,
-        "Hotkeys: F3 HUD | M Mute | F11 Fullscreen | Alt+Y/N Approve/Reject Pairing");
-}
-
-void SdlNativeViewer::render_hud(SDL_Renderer* renderer, int out_w, int /*out_h*/) {
-    NativeStatsSnapshot snap;
-    {
-        std::lock_guard<std::mutex> lock(status_mutex_);
-        snap = cached_snapshot_;
-    }
-
-    const std::string res =
-        (snap.width > 0U && snap.height > 0U)
-            ? (std::to_string(snap.width) + "x" + std::to_string(snap.height))
-            : "--";
-    const std::string fps_in = snap.has_ingress_rate ? format_fixed(snap.ingress_fps, 1) : "--";
-    const std::string fps_dec = snap.has_ingress_rate ? format_fixed(snap.decoded_fps, 1) : "--";
-    const std::string fps_disp = snap.has_display_rate ? format_fixed(snap.displayed_fps, 1) : "--";
-    const std::string fps_skip = snap.has_display_rate ? format_fixed(snap.skipped_fps, 1) : "--";
-    const std::string mbps = snap.has_ingress_rate ? (format_fixed(snap.incoming_mbps, 2) + " Mbps") : "--";
-    const std::string dec_ms = snap.has_ingress_rate ? (format_fixed(snap.avg_decode_ms, 2) + " ms") : "--";
-
-    const std::string line1 =
-        "NATIVE " + res +
-        " | FPS in:" + fps_in + " dec:" + fps_dec + " disp:" + fps_disp + " skip:" + fps_skip +
-        " | " + mbps;
-
-    const std::string link =
-        (snap.transport == "usb") ? "USB"
-        : (snap.transport == "wifi") ? "Wi-Fi"
-                                     : "--";
-    const std::string codec = snap.video_codec.empty() ? "--" : snap.video_codec;
-    const std::string audio_str =
-        std::string(to_string(snap.audio_state)) +
-        ((snap.audio_state == AudioOutputState::Playing || snap.audio_state == AudioOutputState::Quiet)
-             ? (" (" + std::to_string(snap.audio_buffered_ms) + "ms)")
-             : "");
-
-    const std::string smooth_str =
-        frame_pacer_.is_smoothing_active()
-            ? (" buf:" + std::to_string(config_.wifi_buffer_ms) + "ms")
-            : "";
-
-    const std::string line2 =
-        link + " " + codec + " [" + snap.decoder_backend + "/" + snap.renderer_name + "]" +
-        " dec:" + dec_ms + " q:" + std::to_string(snap.video_queue_depth) + smooth_str +
-        " | Audio: " + audio_str +
-        " | F3 HUD  M Mute  Alt+O Screen";
-
-    const float bar_w = std::min(static_cast<float>(out_w) - 16.0f, 820.0f);
-    const SDL_FRect bg{8.0f, 8.0f, std::max(200.0f, bar_w), 40.0f};
-    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    SDL_SetRenderDrawColor(renderer, 11, 14, 20, 210);
-    SDL_RenderFillRect(renderer, &bg);
-    SDL_SetRenderDrawColor(renderer, 48, 58, 73, 255);
-    SDL_RenderRect(renderer, &bg);
-
-    SDL_SetRenderDrawColor(renderer, 238, 242, 248, 255);
-    SDL_RenderDebugText(renderer, 16.0f, 16.0f, line1.c_str());
-    SDL_SetRenderDrawColor(renderer, 155, 194, 255, 255);
-    SDL_RenderDebugText(renderer, 16.0f, 32.0f, line2.c_str());
-}
-
 void SdlNativeViewer::render_scene(
     SDL_Renderer* renderer,
     SDL_Texture* texture,
@@ -956,12 +1676,16 @@ void SdlNativeViewer::render_scene(
     int out_h = 0;
     SDL_GetRenderOutputSize(renderer, &out_w, &out_h);
 
-    SDL_SetRenderDrawColor(renderer, 11, 14, 20, 255);
+    const bool show_sidebar = show_hud_.load(std::memory_order_relaxed);
+    const SidebarGeometry geom = compute_sidebar_geometry(out_w, out_h, show_sidebar);
+
+    // Main canvas stays pure black and empty on standby; all info lives in the right sidebar.
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
     SDL_RenderClear(renderer);
 
-    if (texture && tex_w > 0 && tex_h > 0 && has_drawn_frame_) {
+    if (texture && tex_w > 0 && tex_h > 0 && has_drawn_frame_ && geom.content_w > 0.0f && out_h > 0) {
         last_dst_rect_ = compute_letterbox_rect(
-            static_cast<float>(out_w),
+            geom.content_w,
             static_cast<float>(out_h),
             static_cast<std::uint32_t>(tex_w),
             static_cast<std::uint32_t>(tex_h));
@@ -969,11 +1693,90 @@ void SdlNativeViewer::render_scene(
         SDL_RenderTexture(renderer, texture, nullptr, &dst);
     } else {
         last_dst_rect_ = {};
-        render_standby(renderer, out_w, out_h);
     }
 
-    if (show_hud_.load(std::memory_order_relaxed)) {
-        render_hud(renderer, out_w, out_h);
+    if (geom.visible && geom.w > 0.0f && out_h > 0) {
+        const int cache_w = std::max(1, static_cast<int>(std::lround(geom.w)));
+        const int cache_h = std::max(1, out_h);
+        const bool dimensions_changed =
+            sidebar_cache_ == nullptr || sidebar_cache_w_ != cache_w || sidebar_cache_h_ != cache_h;
+        const SDL_FRect dst{geom.x, 0.0f, geom.w, static_cast<float>(out_h)};
+
+        if (!dimensions_changed && sidebar_cache_valid_ && sidebar_cache_live_ == has_drawn_frame_) {
+            SDL_RenderTexture(renderer, sidebar_cache_, nullptr, &dst);
+            SDL_RenderPresent(renderer);
+            return;
+        }
+
+        SidebarModel model;
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            model.state = status_state_;
+            model.device = status_device_;
+            model.transport = status_transport_;
+            model.message = status_message_;
+            model.snap = cached_snapshot_;
+        }
+        model.live = has_drawn_frame_;
+        model.has_listener = callbacks_.on_listener_action != nullptr;
+        model.smoothing_active = frame_pacer_.is_smoothing_active();
+        model.wifi_buffer_ms = config_.wifi_buffer_ms;
+
+        if (sidebar_cache_usable_) {
+            if (dimensions_changed) {
+                if (sidebar_cache_) {
+                    SDL_DestroyTexture(sidebar_cache_);
+                    sidebar_cache_ = nullptr;
+                }
+                sidebar_cache_ = SDL_CreateTexture(
+                    renderer,
+                    SDL_PIXELFORMAT_ARGB8888,
+                    SDL_TEXTUREACCESS_TARGET,
+                    cache_w,
+                    cache_h);
+                sidebar_cache_w_ = cache_w;
+                sidebar_cache_h_ = cache_h;
+                sidebar_cache_valid_ = false;
+            }
+            bool cached = false;
+            if (sidebar_cache_) {
+                (void)SDL_SetTextureBlendMode(sidebar_cache_, SDL_BLENDMODE_NONE);
+                if (SDL_SetRenderTarget(renderer, sidebar_cache_)) {
+                    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+                    SDL_SetRenderScale(renderer, 1.0f, 1.0f);
+                    SDL_SetRenderDrawColor(renderer, kColSidebarBg.r, kColSidebarBg.g, kColSidebarBg.b, 255);
+                    SDL_RenderClear(renderer);
+                    draw_sidebar_content(renderer, 0.0f, geom.w, static_cast<float>(out_h), model);
+                    SDL_SetRenderTarget(renderer, nullptr);
+                    cached = true;
+                }
+            }
+            if (cached) {
+                sidebar_cache_valid_ = true;
+                sidebar_cache_live_ = has_drawn_frame_;
+                SDL_RenderTexture(renderer, sidebar_cache_, nullptr, &dst);
+            } else {
+                if (sidebar_cache_) {
+                    SDL_DestroyTexture(sidebar_cache_);
+                    sidebar_cache_ = nullptr;
+                    sidebar_cache_w_ = 0;
+                    sidebar_cache_h_ = 0;
+                }
+                sidebar_cache_usable_ = false;
+                sidebar_cache_valid_ = false;
+            }
+        }
+        if (!sidebar_cache_usable_) {
+            SDL_Rect clip{
+                static_cast<int>(std::lround(geom.x)),
+                0,
+                static_cast<int>(std::lround(geom.w)),
+                out_h,
+            };
+            SDL_SetRenderClipRect(renderer, &clip);
+            draw_sidebar_content(renderer, geom.x, geom.w, static_cast<float>(out_h), model);
+            SDL_SetRenderClipRect(renderer, nullptr);
+        }
     }
 
     SDL_RenderPresent(renderer);
@@ -1006,6 +1809,7 @@ bool SdlNativeViewer::run(std::string& error_out) {
         return false;
     }
 
+    SDL_SetWindowMinimumSize(window.get(), 480, 240);
     std::unique_ptr<SDL_Renderer, SdlRendererDeleter> renderer(
         SDL_CreateRenderer(window.get(), nullptr));
     if (!renderer) {
@@ -1077,7 +1881,14 @@ bool SdlNativeViewer::run(std::string& error_out) {
             }
         }
 
-        bool needs_redraw = status_dirty_.exchange(false, std::memory_order_acq_rel);
+        bool needs_redraw = false;
+        const bool status_changed = status_dirty_.exchange(false, std::memory_order_acq_rel);
+        if (status_changed) {
+            sidebar_cache_valid_ = false;
+            if (show_hud_.load(std::memory_order_relaxed)) {
+                needs_redraw = true;
+            }
+        }
         handle_sdl_events(window.get(), renderer.get(), wait_timeout_ms, running, needs_redraw);
         if (!running || quit_requested_.load(std::memory_order_acquire)) {
             break;
@@ -1096,7 +1907,8 @@ bool SdlNativeViewer::run(std::string& error_out) {
         // Check if session went idle/reconnecting after drawing frames -> clear stale frame cleanly.
         {
             std::lock_guard<std::mutex> lock(status_mutex_);
-            if (has_drawn_frame_ && (status_state_ == "idle" || status_state_ == "reconnecting")) {
+            if (has_drawn_frame_ && (status_state_ == "idle" || status_state_ == "reconnecting" ||
+                                     status_state_ == "disconnected" || status_state_ == "error")) {
                 has_drawn_frame_ = false;
                 pointer_down_ = false;
                 needs_redraw = true;
@@ -1130,6 +1942,7 @@ bool SdlNativeViewer::run(std::string& error_out) {
                 std::lock_guard<std::mutex> lock(status_mutex_);
                 cached_snapshot_ = snap;
             }
+            sidebar_cache_valid_ = false;
             if (show_hud_.load(std::memory_order_relaxed)) {
                 needs_redraw = true;
             }
@@ -1169,6 +1982,13 @@ bool SdlNativeViewer::run(std::string& error_out) {
     frame_pacer_.clear();
     if (video_texture) {
         SDL_DestroyTexture(video_texture);
+    }
+    if (sidebar_cache_) {
+        SDL_DestroyTexture(sidebar_cache_);
+        sidebar_cache_ = nullptr;
+        sidebar_cache_w_ = 0;
+        sidebar_cache_h_ = 0;
+        sidebar_cache_valid_ = false;
     }
     return true;
 }

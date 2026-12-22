@@ -1,0 +1,47 @@
+{
+  "skills": {
+    "cmake": {
+      "commit": "92ded2dd7e5bd291ad798571dfca5b226b229a2c",
+      "computedHash": "73b0f1e334e5e5d5cb50460fa71e35e6029fab5f56a4a91b83a5d0af597d7a52",
+      "skillPath": "skills/build-systems/cmake/SKILL.md",
+      "source": "mohitmishra786/low-level-dev-skills",
+      "sourceType": "github"
+    },
+    "cpp": {
+      "commit": "7682ca77710e0971eab4e0ae5dddfa281aea0ba5",
+      "computedHash": "f87b3c82917be8e64c6b9607b643455ca7a049bafe0f2128f4b7b9fd40406251",
+      "skillPath": "cpp/SKILL.md",
+      "source": "Mindrally/skills",
+      "sourceType": "github"
+    },
+    "cpp-coding-standards": {
+      "commit": "555c441111f6f208982c5f46f8e2c6805e9f91fa",
+      "computedHash": "324ceea2c562f3eff848d258ba84318caf1e353ccce862e85ab4275486e72f1e",
+      "skillPath": "skills/cpp-coding-standards/SKILL.md",
+      "source": "affaan-m/ECC",
+      "sourceType": "github"
+    },
+    "cpp-testing": {
+      "commit": "555c441111f6f208982c5f46f8e2c6805e9f91fa",
+      "computedHash": "09d2c32374ed6bdabede7a48b389ef8fc3f9e0b0dc2fa87deacd449fd9b7edf1",
+      "skillPath": "skills/cpp-testing/SKILL.md",
+      "source": "affaan-m/ECC",
+      "sourceType": "github"
+    },
+    "ffmpeg": {
+      "commit": "ca7d4e61003cf182565fdb27feec42443ae3a2fb",
+      "computedHash": "8eb6151a44cc631404ab9c718bbc8552f6422b3ea44292cf47fc5d04c770014f",
+      "skillPath": ".claude/skills/ffmpeg/SKILL.md",
+      "source": "digitalsamba/agent-video-toolkit",
+      "sourceType": "github"
+    },
+    "modern-cpp": {
+      "commit": "c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5",
+      "computedHash": "33d005f91709c390b9bfe1da5fe5268307f04855afc967d5b7fb544f501b7425",
+      "skillPath": "plugins/modern-cpp/skills/modern-cpp/SKILL.md",
+      "source": "trailofbits/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

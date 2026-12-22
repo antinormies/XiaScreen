@@ -45,7 +45,7 @@ namespace {
 
 constexpr std::string_view kWaitingForPhone = "Waiting for an authorized USB or paired Wireless ADB connection.";
 constexpr std::string_view kWaitingForDirectPhone =
-    "Ready for no-ADB sharing — open http://127.0.0.1:8765/pair to scan QR or connect via USB.";
+    "Listening for a phone. Pair this PC, then tap Start sharing on Android.";
 
 enum class RunMode : std::uint8_t {
     Direct = 0, // Default consumer mode (MediaProjection + TLS 1.3 Wi-Fi / USB AOA, zero ADB)
@@ -126,7 +126,7 @@ void print_help() {
         << "  --hwdec <auto|vaapi|d3d11va|software>\n"
         << "                                Native video decoder backend (default: auto)\n"
         << "  --vsync <0|1|adaptive>        Native renderer VSync (default: 0 for lowest gaming latency)\n"
-        << "  --no-hud                      Start native window with stats HUD hidden (F3 toggles)\n"
+        << "  --no-hud                      Start with the native right sidebar hidden (F3 toggles)\n"
         << "  --host <ip>                   Loopback HTTP/OBS/Pair bind address (default: 127.0.0.1)\n"
         << "  --port <port>                 HTTP/WS listener port (default: 8765)\n"
         << "  --codec <h264|h265>           Override preferred video codec (default: h264 for universal playback)\n"
@@ -1240,6 +1240,8 @@ private:
   code{background:#0a0e15;border:1px solid var(--border);padding:3px 6px;border-radius:6px;word-break:break-all;font-size:12px;}
   button{background:#1f2a3c;color:var(--text);border:1px solid var(--border);border-radius:8px;padding:8px 14px;cursor:pointer;font:inherit;font-weight:600;}
   button:hover{background:#2c3b54;}
+  button:disabled{opacity:.45;cursor:default;}
+  #listener-error{color:var(--danger);margin-top:8px;}
   button.ok{background:#14532d;border-color:#22c55e;}
   button.danger{background:#5f1a1a;border-color:var(--danger);}
   .item{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-top:1px solid var(--border);flex-wrap:wrap;}
@@ -1252,11 +1254,22 @@ private:
 <body>
   <h1>XiaScreen Secure Pairing</h1>
   <p>No Developer options or ADB required. Scan the one-time QR code in the XiaScreen Android app or enter the code manually. <a href="/">Open Viewer</a> · <a href="/obs">OBS Clean Source</a></p>
+  <section class="card">
+    <h2 style="margin:0 0 8px">Phone connection</h2>
+    <p id="connection" role="status">Checking connection…</p>
+    <div id="actions" style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="ok" id="connect">Connect</button>
+      <button id="reconnect">Reconnect</button>
+      <button id="check">Check connection</button>
+      <button id="disconnect" class="danger">Disconnect</button>
+    </div>
+    <div id="listener-error" role="alert"></div>
+  </section>
   <div class="card" id="pending-card" hidden>
     <h2>Pending Approval</h2>
     <div id="pending-list"></div>
   </div>
-  <div class="card">
+  <div class="card" id="invitation-card" hidden>
     <div class="row">
       <div class="qr" id="qr-box"></div>
       <div style="flex:1;min-width:240px;">
@@ -1278,14 +1291,54 @@ private:
     <div id="devices-list" style="margin-top:10px;"></div>
   </div>
 <script>
-async function act(path){await fetch(path,{method:'POST'});await refresh();}
+const byId=id=>document.getElementById(id);
+let refreshing=false;
+let revision=0;
+async function act(path){
+  if(refreshing)return;
+  refreshing=true;
+  ++revision;
+  for(const b of byId('actions').children)b.disabled=true;
+  byId('connection').textContent=path.endsWith('reconnect')?'Reconnecting…':path.endsWith('disconnect')?'Disconnecting…':'Checking connection…';
+  byId('listener-error').textContent='';
+  try{
+    if(path!=='check'){
+      const res=await fetch(path,{method:'POST',signal:AbortSignal.timeout(8000)});
+      if(!res.ok)throw new Error((await res.json()).error||'Request failed');
+    }
+  }catch(err){byId('listener-error').textContent=err.message;}
+  finally{refreshing=false;await refresh();}
+}
+for(const b of byId('actions').children)b.onclick=()=>act(b.id==='check'?'check':'/api/pair/'+b.id);
 document.getElementById('btn-new').onclick=()=>act('/api/pair/new');
 document.getElementById('btn-forget-all').onclick=()=>act('/api/pair/forget-all');
 function clearNode(n){while(n.firstChild)n.removeChild(n.firstChild);}
 async function refresh(){
-  const r=await fetch('/api/pair/status',{cache:'no-store'});
-  if(!r.ok)return;
-  const d=await r.json();
+  if(refreshing)return;
+  const seq=++revision;
+  let health,d;
+  try{
+    [health,d]=await Promise.all(['/health','/api/pair/status'].map(async path=>{
+      const res=await fetch(path,{cache:'no-store',signal:AbortSignal.timeout(4000)});
+      if(!res.ok)throw new Error('Unavailable');
+      return res.json();
+    }));
+  }catch{
+    if(seq!==revision)return;
+    byId('connection').textContent='PC receiver unreachable. Check that XiaScreen is running.';
+    for(const b of byId('actions').children)b.disabled=b.id!=='check';
+    byId('invitation-card').hidden=byId('pending-card').hidden=true;
+    return;
+  }
+  if(seq!==revision)return;
+  byId('connect').disabled=health.listening;
+  byId('check').disabled=false;
+  byId('reconnect').disabled=byId('disconnect').disabled=!health.listening;
+  byId('invitation-card').hidden=!health.listening;
+  byId('connection').textContent=!health.listening?'Disconnected · Phone listener off':
+    health.state==='streaming'?'Receiving video from '+health.deviceName+' · '+health.transport:
+    health.state==='connecting'?'Connected to '+health.deviceName+' · Waiting for video':
+    'Listening on port '+health.directTlsPort+' · Start sharing on your phone';
   document.getElementById('pc-name').textContent=d.pcName;
   document.getElementById('pc-fp').textContent=d.shortFingerprint+' ('+d.certSha256+')';
   const qrBox=document.getElementById('qr-box');
@@ -1435,11 +1488,24 @@ public:
                 .on_status_changed = {},
             });
 
+        if (!start_listener(error_out)) {
+            // Keep the loopback controls available to retry after a port conflict.
+            std::cerr << "[xiascreen] " << error_out << "\n";
+            error_out.clear();
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool start_listener(std::string& error_out) {
+        if (receiver_->listening()) return true;
         if (!receiver_->start(error_out)) {
-            server_->stop();
+            server_->set_cached_status_json(
+                R"({"type":"status","state":"idle","listening":false,"message":"Phone port unavailable. Check the port and retry."})");
+            if (native_sink_) {
+                native_sink_->on_session_status("error", "", "", "Cannot open listener. Check the port and retry.");
+            }
             return false;
         }
-
         if (opts_.aoa_target.has_value() && xiascreen::direct::has_libusb_aoa_support()) {
             xiascreen::direct::AoaIdentityStrings aoa_id;
             aoa_id.serial = receiver_->identity().pc_id();
@@ -1457,7 +1523,7 @@ public:
         const auto inv = store_->create_invitation(advertise_host_, receiver_->bound_port());
         print_initial_invitation(inv);
         server_->set_cached_status_json(
-            R"({"type":"status","state":"idle","serial":"","deviceName":"","transport":"","width":0,"height":0,"videoCodec":"","audioCodec":"","message":")" +
+            R"({"type":"status","state":"idle","listening":true,"serial":"","deviceName":"","transport":"","width":0,"height":0,"videoCodec":"","audioCodec":"","message":")" +
             xiascreen::status::escape_json_string(kWaitingForDirectPhone) + R"("})");
         if (native_sink_) {
             native_sink_->on_session_status("idle", "", "", kWaitingForDirectPhone);
@@ -1465,15 +1531,40 @@ public:
         return true;
     }
 
+    using StopReason = xiascreen::direct::DirectReceiver::StopReason;
+
+    void stop_listener(StopReason reason = StopReason::Disconnect) {
+        if (!receiver_) return;
+        // Android ends MediaProjection on a disconnect command. For Reconnect,
+        // close only the link so the phone can retry its authorized session.
+        if (reason == StopReason::Disconnect) receiver_->disconnect_active("Stopped from PC");
+        aoa_host_.reset();
+        receiver_->stop(reason);
+    }
+
+    void post_listener_action(std::string_view action) {
+        asio::post(io_, [this, action = std::string(action)]() {
+            if (!receiver_) return;
+            if (action == "check") {
+                const auto snap = receiver_->status_snapshot();
+                const bool listening = receiver_->listening();
+                const auto state = !listening ? "disconnected" : snap.device_id.empty() ? "idle"
+                    : snap.metrics.video_frames == 0 ? "connecting" : "streaming";
+                if (native_sink_ && store_->list_pending().empty()) {
+                    native_sink_->on_session_status(state, snap.device_name, snap.transport,
+                        listening ? "Checked port " + std::to_string(receiver_->bound_port()) +
+                            (snap.device_id.empty() ? " - waiting for phone" : " - phone connected")
+                                  : "Checked - listener off. Alt+C to connect.");
+                }
+                return;
+            }
+            (void)handle_pair_action(action, {});
+        });
+    }
+
     void stop() {
-        if (aoa_host_) {
-            aoa_host_->stop();
-            aoa_host_.reset();
-        }
-        if (receiver_) {
-            receiver_->stop();
-            receiver_.reset();
-        }
+        stop_listener();
+        receiver_.reset();
         if (server_) {
             server_->stop();
             server_.reset();
@@ -1559,6 +1650,7 @@ private:
             << R"(,"videoBytes":)" << snap.metrics.video_bytes
             << R"(,"audioPackets":)" << snap.metrics.audio_packets
             << R"(,"audioBytes":)" << snap.metrics.audio_bytes
+            << R"(,"listening":)" << (receiver_ && receiver_->listening() ? "true" : "false")
             << R"(,"directTlsPort":)" << direct_bound_port()
             << R"(,"clients":)" << (server_ ? server_->client_count() : 0U);
 #ifdef XIASCREEN_HAS_NATIVE_VIEWER
@@ -1634,7 +1726,20 @@ private:
     [[nodiscard]] std::pair<std::string, std::string> handle_pair_action(
         std::string_view action,
         std::string_view id) {
+        if (action == "disconnect" || action == "reconnect") {
+            stop_listener(action == "reconnect" ? StopReason::Reconnect : StopReason::Disconnect);
+            if (action == "disconnect") return {"200 OK", build_health_json()};
+        }
+        if (action == "connect" || action == "reconnect") {
+            std::string error;
+            if (!start_listener(error)) {
+                std::cerr << "[xiascreen] " << error << '\n';
+                return {"503 Service Unavailable", R"({"ok":false,"error":"Unable to open the phone listener. Check the port and retry."})"};
+            }
+            return {"200 OK", build_health_json()};
+        }
         if (action == "new") {
+            if (!receiver_->listening()) return {"409 Conflict", R"({"ok":false,"error":"Connect first."})"};
             const auto inv = store_->create_invitation(advertise_host_, direct_bound_port());
             print_initial_invitation(inv);
             return {"200 OK", R"({"ok":true})"};
@@ -1657,10 +1762,6 @@ private:
         if (action == "forget-all") {
             if (receiver_) receiver_->forget_all_and_disconnect();
             else store_->forget_all();
-            return {"200 OK", R"({"ok":true})"};
-        }
-        if (action == "disconnect") {
-            if (receiver_) receiver_->disconnect_active("Stopped from PC");
             return {"200 OK", R"({"ok":true})"};
         }
         return {"404 Not Found", R"({"ok":false})"};
@@ -1867,6 +1968,7 @@ int main(int argc, char** argv) {
                 xiascreen::native::NativeControlCallbacks{
                     .on_request_reset_video = [&daemon]() { daemon.post_request_reset_video(); },
                     .on_pairing_decision = [&daemon](bool approve) { daemon.post_pairing_decision(approve); },
+                    .on_listener_action = [&daemon](std::string_view action) { daemon.post_listener_action(action); },
                 });
             daemon.set_native_sink(native_viewer);
             daemon.set_native_stats_reader([native_viewer]() { return native_viewer->latest_stats(); });

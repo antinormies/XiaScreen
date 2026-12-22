@@ -2,6 +2,12 @@
 /android-permissions-security/
 /android-profiler/
 /anr-audit-and-fix/
+/cmake/
+/cpp/
+/cpp-coding-standards/
+/cpp-testing/
 /edge-to-edge/
+/ffmpeg/
 /jetpack-compose-performance/
+/modern-cpp/
 /testing-setup/

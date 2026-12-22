@@ -74,10 +74,52 @@ XiaScreen reads real Android `NetworkCapabilities` / `WifiInfo` telemetry withou
 
 ## PC Viewer Options & Hotkeys
 
+In direct mode the PC starts listening automatically. Use **Phone Capture** in Studio, the browser viewer, or the local [pairing page](http://127.0.0.1:8765/pair) to manage the listener. The native viewer also supports these shortcuts.
+
+| Action | Native shortcut | Effect |
+| --- | --- | --- |
+| Connect | Alt+C | Open the phone listener and issue a new invitation if it was off. Tap **Start sharing** on Android. |
+| Check connection | Alt+K | Check whether the listener is off, waiting for a phone, connected and waiting for video, or receiving video. |
+| Reconnect | Alt+R | Restart the listener so an interrupted phone can retry while its sharing authorization is valid. |
+| Disconnect | Alt+D | End the phone session, stop listening and clear temporary trust. Remembered phones stay paired. |
+
+Disconnect leaves the local viewer and Studio running. To accept another phone, choose **Connect**. If the phone's authorization has expired, pair again as needed and approve sharing on Android.
+
 - `--viewer <auto|native|browser|both>`: Native SDL3 + FFmpeg hardware-accelerated viewer (VA-API / D3D11VA with CPU fallback) or browser/OBS listener.
 - `--codec <h264|h265>`, `--bitrate <bps>`, `--max-size <px>`, `--max-fps <fps>`, `--no-audio`, `--wifi-buffer-ms <0..150>`.
-- Native window hotkeys: **F3** stats HUD, **M** mute, **F11 / Alt+Enter** fullscreen, **Alt+Y / Alt+N** approve/reject pending phone pairing.
-- Browser viewer: `http://127.0.0.1:8765` (with live stats & audio controls) and `http://127.0.0.1:8765/obs` (overlay-free OBS Browser Source; add `?stats=1` for standalone monitor mode).
+- The native and browser viewers keep controls, connection messages and live statistics in a right sidebar. Press **F3** to hide or restore it. Launch the native viewer with `--no-hud` to start with the sidebar hidden.
+- In the native window, **M** toggles mute, **F11 / Alt+Enter** toggles fullscreen, and **Alt+Y / Alt+N** approves or rejects phone pairing.
+- Open the [browser viewer](http://127.0.0.1:8765) for interactive controls or use the [clean OBS source](http://127.0.0.1:8765/obs) for video alone. Add `?stats=1` to the OBS URL for a separate statistics panel.
+
+## Integrated PC Studio (`stream-template/` + `xiascreen-studio`)
+
+XiaScreen integrates [`stream-template/`](stream-template/) (Git submodule `git@github.com:antinormies/stream-template.git`) as a unified PC broadcasting studio combining **mobile screen capture**, **camera with MediaPipe background cutout**, **custom backgrounds**, **Live2D avatar**, **audio mixing**, and **TLS-verified RTMPS livestreaming** inside one desktop app. The desktop app presents **two independent preview panes**: a **Phone Preview** (XiaScreen mobile capture only) and a **Camera + Avatar Preview** (the VTuber program). The two are never composited into the same frame.
+
+- **Separate previews, one app**:
+  - **Phone Preview** displays only the XiaScreen phone stream in its own pane. It never includes camera, background, or Live2D overlays and is local-only: it is not sent to RTMPS, not mixed into program audio, and hidden in `F12` clean OBS mode.
+  - **Camera + Avatar Preview** displays the stream-template program composition: webcam + MediaPipe background replacement/blur + selected background + Live2D avatar. This is the frame sent to livestream platforms and captured by OBS in `F12` streaming mode. The preview is rendered locally at full device-pixel resolution (HiDPI aware) instead of upscaling low-res IPC preview frames, with a **WebGPU** camera cutout compositor (`gpu-person.ts`), **WebGL2** Live2D avatar (GPU), and GPU-rasterized canvas layers; fallback to Canvas2D is automatic when WebGPU is unavailable. Electron enables `WebGPU`, `CanvasOopRasterization`, GPU rasterization, zero-copy and ignores the GPU blocklist at startup.
+- **Isolated C++20 media pipeline (`pc-bridge/xiascreen-studio`)**: Subscribes to XiaScreen's local compressed `/ws` phone stream over loopback (requiring `appId` + `mode === "direct"` health match and `stdin.write()`/`drain` backpressure), decodes phone video/audio natively (VA-API / D3D11VA hardware preference with software fallback), emits two separate preview streams (`PreviewFrame` for the Camera + Avatar program, `PhonePreviewFrame` for the phone-only pane), composites Background + Camera cutout + Live2D layers directly in YUV420P/NV12 with cached static overlays plus main-thread SDL3 native YUV GPU previews (with automatic CPU `libswscale` fallback), mixes independent 48 kHz Mic + TTS program audio (phone audio stays muted/local-only), and encodes H.264 (hardware-first VA-API/NVENC/QSV/AMF/MF with `libx264` fallback) + AAC to `libavformat` FLV/RTMPS with certificate + hostname verification and redacted FFmpeg logs. In Studio runtime the native program preview stream is disabled (`programPreviewEnabled=false`) because the Electron GPU preview is the visible Camera + Avatar view; the helper still emits the separate phone preview stream and encodes the RTMPS program.
+- **One-app launch**:
+  ```bash
+  # 1. Build native C++20 binaries (`xiascreen` + `xiascreen-studio`)
+  cmake --preset linux-release -DFETCHCONTENT_UPDATES_DISCONNECTED=ON
+  cmake --build --preset linux-release -j2
+
+  # 2. Install & build Electron studio UI (first time or after UI edits)
+  npm --prefix stream-template ci
+  npm --prefix stream-template run build
+
+  # 3. Launch the integrated studio (auto-manages local no-ADB xiascreen & xiascreen-studio)
+  ./scripts/run-studio.sh
+  ```
+- **Binary discovery order**: `XIASCREEN_BIN` / `XIASCREEN_STUDIO_BIN` env vars -> `build/{linux,windows}-{release,debug}/pc-bridge/` -> packaged `resourcesPath/bin`. When native binaries are absent, `stream-template` gracefully falls back to standalone camera/background/avatar mode.
+- **Privacy & livestream security**:
+  - Pairing QR, 6-digit SAS approval, paired phone management, and USB AOA selection stay strictly inside the private sidebar and are **never** composited into the program feed or OBS output (`F12`).
+  - Phone disconnects or stops immediately clear the Phone Preview pane (neutral placeholder) so a stale mobile screen never lingers.
+  - Stream keys and RTMPS destinations travel **only** just-in-time over private anonymous pipes to `xiascreen-studio` — never in CLI flags, environment variables, logs, `localStorage`, or chat/AI/TTS payloads. Optional persistence uses Electron `safeStorage` (real OS keychain only; Linux `basic_text` fallback is treated as unavailable) in an encrypted V2 bundle covering both destination URL and stream key, bound to exact destination reuse with zero cleartext disk fallback.
+  - Going live requires explicit two-step confirmation showing the redacted destination (`rtmps://host/<redacted>`), program resolution/orientation (16:9 landscape or 9:16 portrait), and encoder. `1080p @ 60 fps` is a tested synthetic/loopback target, not an operational guarantee; actual live throughput depends on host GPU/CPU and upstream network.
+- **Preserved standalone workflows**: Standalone `xiascreen` native SDL3 viewer, browser viewer (`http://127.0.0.1:8765`), OBS Browser Source (`http://127.0.0.1:8765/obs`), and standalone `stream-template` OBS Window Capture (`F12`) all remain intact.
+- **Cross-repo Git workflow**: Keep active work on matching feature branches (for example `feat/stream-studio`) in both repos. Commit inside `stream-template/` first, then update the parent `XiaScreen` submodule gitlink pin alongside parent changes.
 
 ## Advanced ADB Compatibility Mode (Explicit Opt-In)
 
@@ -90,8 +132,9 @@ If you explicitly need remote PC touch/keyboard control via `scrcpy`, run PC wit
 
 ## Repository Layout
 - [`core/`](core/) — OS-agnostic C++20 library (`DirectProtocol` binary framing, `scrcpy v5.1` demuxer, `ControlMessage` codec, RFC 6455 WS wire, lock-free SPSC ring buffer, reconnect watchdog).
-- [`pc-bridge/`](pc-bridge/) — Cross-OS C++20 `xiascreen` receiver (OpenSSL TLS 1.3 identity/pinning & pairing store, `libqrencode` QR renderer, `libusb-1.0` USB AOA host, native SDL3 + FFmpeg viewer, embedded `web-client`, optional `--adb` backend).
+- [`pc-bridge/`](pc-bridge/) — Cross-OS C++20 `xiascreen` receiver (OpenSSL TLS 1.3 identity/pinning & pairing store, `libqrencode` QR renderer, `libusb-1.0` USB AOA host, native SDL3 + FFmpeg viewer, embedded `web-client`, optional `--adb` backend) and `xiascreen-studio` native compositor/mixer/RTMPS pipeline.
+- [`stream-template/`](stream-template/) — Electron + TypeScript PC studio UI submodule (draggable scene editor, MediaPipe camera cutout, Live2D avatar, live chat AI/TTS, private XiaScreen pairing/mixer/RTMPS controls).
 - [`app/`](app/) — Android Kotlin + Jetpack Compose app (`MediaProjection` foreground service, hardware `MediaCodec` surface video encoder, optional `AudioPlaybackCapture` Opus encoder, pinned TLS 1.3 Wi-Fi/AOA/USB-net transports, live Wi-Fi link policy).
 - [`web-client/`](web-client/) — TypeScript WebCodecs (`VideoDecoder` + `AudioDecoder` + Web Audio) receiver bundled directly into `xiascreen`.
 - [`third_party/scrcpy/`](third_party/scrcpy/) — Upstream `genymobile/scrcpy` v5.1 Git submodule (**read-only**).
-- [`docs/plans/`](docs/plans/) — Paired prompt & implementation plans including [`safer-streaming.plan.md`](docs/plans/safer-streaming.plan.md) and [`wifi-sharing.plan.md`](docs/plans/wifi-sharing.plan.md).
+- [`docs/plans/`](docs/plans/) — Paired prompt & implementation plans including [`safer-streaming.plan.md`](docs/plans/safer-streaming.plan.md), [`wifi-sharing.plan.md`](docs/plans/wifi-sharing.plan.md), and [`stream-studio.plan.md`](docs/plans/stream-studio.plan.md).

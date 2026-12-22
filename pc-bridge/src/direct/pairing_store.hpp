@@ -150,6 +150,8 @@ public:
     [[nodiscard]] std::vector<PairedDeviceInfo> list_paired_devices() const;
     [[nodiscard]] bool forget_device(std::string_view device_id);
     void forget_all();
+    // Reconnect keeps existing grants within their original deadlines. Disconnect revokes them.
+    void cancel_listener_pairings(bool reconnecting);
 
     [[nodiscard]] const std::string& pc_id() const noexcept { return pc_id_; }
     [[nodiscard]] const std::string& pc_name() const noexcept { return pc_name_; }

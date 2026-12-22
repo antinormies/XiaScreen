@@ -48,12 +48,13 @@ struct NativeControlCallbacks {
     std::function<void()> on_switch_wifi{};
     std::function<void()> on_request_reset_video{};
     std::function<void(bool approve)> on_pairing_decision{};
+    std::function<void(std::string_view)> on_listener_action{};
 };
 
 // Native C++20 SDL3 + FFmpeg PC viewer.
 // Receives demuxed scrcpy packets directly in-process (zero WebSocket/browser hops),
 // decodes video/audio on dedicated std::jthread workers, and presents via SDL3 GPU
-// shaders on the main thread with an optional live stats HUD (F3).
+// shaders on the main thread with a dedicated toggleable right-hand control/stats sidebar (F3).
 class SdlNativeViewer final : public NativeMediaSink {
 public:
     SdlNativeViewer(NativeViewerConfig config, NativeControlCallbacks callbacks);
@@ -151,8 +152,6 @@ private:
         SDL_Texture* texture,
         int tex_w,
         int tex_h);
-    void render_hud(SDL_Renderer* renderer, int out_w, int out_h);
-    void render_standby(SDL_Renderer* renderer, int out_w, int out_h);
     void set_muted(bool muted);
 
     NativeViewerConfig config_;
@@ -201,6 +200,14 @@ private:
     std::string status_transport_;
     std::string status_message_{"Plug in your Android phone via USB — native video & audio start automatically."};
     NativeStatsSnapshot cached_snapshot_;
+
+    // Main-thread cached sidebar render target (rebuilt only when status/stats/layout change).
+    SDL_Texture* sidebar_cache_ = nullptr;
+    int sidebar_cache_w_ = 0;
+    int sidebar_cache_h_ = 0;
+    bool sidebar_cache_valid_ = false;
+    bool sidebar_cache_live_ = false;
+    bool sidebar_cache_usable_ = true;
 };
 
 } // namespace works::dreamteam::xiascreen::native

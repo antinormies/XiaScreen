@@ -11,6 +11,7 @@
 
 #include <asio.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -77,8 +78,13 @@ public:
     ~DirectReceiver();
 
     [[nodiscard]] bool start(std::string& error_out);
-    void stop();
+    enum class StopReason { Disconnect, Reconnect };
+    void stop(StopReason reason = StopReason::Disconnect);
 
+    [[nodiscard]] bool listening() const noexcept { return bound_port_ != 0; }
+    [[nodiscard]] bool accepts_peer(std::uint64_t id) const noexcept {
+        return !stopped_ && id >= first_peer_id_;
+    }
     [[nodiscard]] std::uint16_t bound_port() const noexcept { return bound_port_; }
     [[nodiscard]] const DirectIdentity& identity() const noexcept { return identity_; }
     [[nodiscard]] std::shared_ptr<PairingStore> pairing_store() const noexcept { return pairing_store_; }
@@ -142,7 +148,7 @@ private:
     asio::io_context& io_;
     std::string bind_host_;
     std::uint16_t requested_port_;
-    std::uint16_t bound_port_ = 0;
+    std::atomic<std::uint16_t> bound_port_{0};
     DirectIdentity identity_;
     std::shared_ptr<PairingStore> pairing_store_;
     session::StreamOptions stream_options_;
@@ -153,7 +159,10 @@ private:
     asio::ip::tcp::acceptor acceptor_;
     asio::steady_timer tick_timer_;
     std::atomic<std::uint64_t> next_conn_id_{1};
-    bool stopped_ = false;
+    // A USB-only receiver can be used without starting TCP.
+    std::atomic<bool> stopped_{false};
+    std::atomic<std::uint64_t> first_peer_id_{1};
+    std::uint64_t generation_ = 0; // accept and timer callbacks on the I/O thread
 
     mutable std::mutex state_mutex_;
     std::uint64_t active_conn_id_ = 0;

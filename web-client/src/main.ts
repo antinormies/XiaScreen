@@ -17,6 +17,7 @@ import { ViewerVideo, type VideoIssue } from "./video.js";
 interface StatusMessage {
   readonly type?: unknown;
   readonly state?: unknown;
+  readonly listening?: unknown;
   readonly serial?: unknown;
   readonly transport?: unknown;
   readonly width?: unknown;
@@ -27,8 +28,10 @@ interface StatusMessage {
 }
 
 const params = new URLSearchParams(window.location.search);
-const isObsClean = window.location.pathname.startsWith("/obs") || params.get("clean") === "1";
-const showMonitor = !isObsClean || params.get("stats") === "1";
+const isObsRoute = window.location.pathname.startsWith("/obs");
+const statsOptIn = params.get("stats") === "1";
+const isObsClean = isObsRoute || params.get("clean") === "1";
+const showMonitor = !isObsClean || statsOptIn;
 
 function element<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -36,7 +39,14 @@ function element<T extends HTMLElement>(id: string): T {
   return node as T;
 }
 
-const hud = element("hud");
+function svgElement<T extends SVGElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`Missing viewer element: ${id}`);
+  return node as unknown as T;
+}
+
+const sidebar = element("sidebar");
+const sidebarToggleBtn = element<HTMLButtonElement>("btn-sidebar");
 const canvas = element<HTMLCanvasElement>("screen");
 const overlay = element("overlay");
 const overlayTitle = element("overlay-title");
@@ -55,16 +65,101 @@ const fpsValue = element("stats-fps");
 const bitrateValue = element("stats-bitrate");
 const connectionValue = element("stats-connection");
 const audioValue = element("stats-audio");
+const fpsSparkLine = svgElement<SVGPathElement>("spark-fps-line");
+const fpsSparkArea = svgElement<SVGPathElement>("spark-fps-area");
+const fpsSparkEmpty = element("spark-fps-empty");
+const bitrateSparkLine = svgElement<SVGPathElement>("spark-bitrate-line");
+const bitrateSparkArea = svgElement<SVGPathElement>("spark-bitrate-area");
+const bitrateSparkEmpty = element("spark-bitrate-empty");
 const pairBtnEl = element<HTMLButtonElement>("btn-pair");
 const screenOffBtnEl = element<HTMLButtonElement>("btn-screen-off");
 const backBtnEl = element<HTMLButtonElement>("btn-back");
 const homeBtnEl = element<HTMLButtonElement>("btn-home");
 const rotateBtnEl = element<HTMLButtonElement>("btn-rotate");
 
-hud.hidden = isObsClean;
 monitor.hidden = !showMonitor;
 document.body.classList.toggle("obs-clean", isObsClean);
 document.body.classList.toggle("transparent-standby", params.get("transparent") === "1");
+
+let sidebarVisible = showMonitor;
+function applySidebarVisibility(): void {
+  sidebar.hidden = !sidebarVisible;
+  sidebarToggleBtn.setAttribute("aria-expanded", String(sidebarVisible));
+  sidebarToggleBtn.setAttribute("aria-label", sidebarVisible ? "Hide sidebar (F3)" : "Show sidebar (F3)");
+  sidebarToggleBtn.title = sidebarVisible ? "Hide sidebar (F3)" : "Show sidebar (F3)";
+}
+applySidebarVisibility();
+sidebarToggleBtn.addEventListener("click", () => {
+  sidebarVisible = !sidebarVisible;
+  applySidebarVisibility();
+});
+window.addEventListener("keydown", (event: KeyboardEvent) => {
+  if (isObsClean || event.repeat || event.key !== "F3" || event.altKey || event.ctrlKey || event.metaKey) return;
+  const target = event.target;
+  if (target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) {
+    return;
+  }
+  event.preventDefault();
+  sidebarVisible = !sidebarVisible;
+  applySidebarVisibility();
+});
+
+function setButtonLabel(button: HTMLButtonElement, text: string): void {
+  const label = button.querySelector<HTMLElement>("[data-label]");
+  if (label) label.textContent = text;
+  else button.textContent = text;
+}
+
+const SPARK_WIDTH = 300;
+const SPARK_HEIGHT = 64;
+const SPARK_PAD = 6;
+const HISTORY_LIMIT = 40;
+const fpsHistory: number[] = [];
+const bitrateHistory: number[] = [];
+
+function renderSparkline(
+  line: SVGPathElement,
+  area: SVGPathElement,
+  empty: HTMLElement,
+  samples: readonly number[],
+  floor: number,
+): void {
+  if (samples.length === 0) {
+    line.setAttribute("d", "");
+    area.setAttribute("d", "");
+    empty.hidden = false;
+    return;
+  }
+  const finite = samples.filter((value) => Number.isFinite(value));
+  const max = Math.max(floor, ...finite);
+  const usableW = SPARK_WIDTH - SPARK_PAD * 2;
+  const usableH = SPARK_HEIGHT - SPARK_PAD * 2;
+  const step = usableW / Math.max(1, samples.length - 1);
+  const points = samples.map((value, index) => {
+    const safe = Number.isFinite(value) ? Math.max(0, Math.min(max, value)) : 0;
+    return {
+      x: SPARK_PAD + index * step,
+      y: SPARK_HEIGHT - SPARK_PAD - (safe / max) * usableH,
+    };
+  });
+  const first = points[0]!;
+  const last = points[points.length - 1]!;
+  const path = points.length === 1
+    ? `M ${first.x.toFixed(2)} ${first.y.toFixed(2)} l 0.01 0`
+    : points.map((point, index) =>
+      `${index === 0 ? "M" : "L"} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`).join(" ");
+  const baseline = SPARK_HEIGHT - SPARK_PAD;
+  line.setAttribute("d", path);
+  area.setAttribute("d", `${path} L ${last.x.toFixed(2)} ${baseline.toFixed(2)} L ${first.x.toFixed(2)} ${baseline.toFixed(2)} Z`);
+  empty.hidden = true;
+}
+
+function clearSparkHistory(): void {
+  fpsHistory.length = 0;
+  bitrateHistory.length = 0;
+  renderSparkline(fpsSparkLine, fpsSparkArea, fpsSparkEmpty, fpsHistory, 1);
+  renderSparkline(bitrateSparkLine, bitrateSparkArea, bitrateSparkEmpty, bitrateHistory, 0.25);
+}
 
 const ctx2d = canvas.getContext("2d", { alpha: false, desynchronized: true });
 const statWindow = new StreamStats(performance.now());
@@ -73,6 +168,46 @@ let ws: WebSocket | null = null;
 let reconnectTimer: number | null = null;
 let reconnectDelayMs = 250;
 let bridgeState: BridgeState | null = null;
+let listening: boolean | undefined;
+let listenerBusy = false;
+const listenerActions = ["connect", "reconnect", "check", "disconnect"] as const;
+
+function updateListenerControls(): void {
+  for (const action of listenerActions) {
+    const button = element<HTMLButtonElement>("btn-" + action);
+    button.hidden = listening === undefined || isObsClean;
+    button.disabled = listenerBusy || (action === "connect" ? Boolean(listening) : action !== "check" && !listening);
+  }
+  for (const button of [screenOffBtnEl, backBtnEl, homeBtnEl, rotateBtnEl]) {
+    button.hidden = listening !== undefined;
+  }
+}
+
+async function controlListener(action: typeof listenerActions[number]): Promise<void> {
+  if (listenerBusy || listening === undefined) return;
+  listenerBusy = true;
+  updateListenerControls();
+  connectionNotice.hidden = false;
+  connectionNotice.textContent = action === "check" ? "Checking connection…" :
+    action === "reconnect" ? "Reconnecting…" : action === "connect" ? "Connecting…" : "Disconnecting…";
+  try {
+    const check = action === "check";
+    const res = await fetch(check ? "/health" : "/api/pair/" + action, {
+      method: check ? "GET" : "POST", cache: "no-store", signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error();
+    const health = await res.json() as { listening?: boolean; state?: string; directTlsPort?: number };
+    if (typeof health.listening !== "boolean") throw new Error();
+    connectionNotice.textContent = !health.listening ? "Listener off" :
+      health.state === "streaming" ? "Receiving video" : health.state === "connecting" ?
+        "Phone connected" : "Listening on port " + health.directTlsPort;
+  } catch {
+    connectionNotice.textContent = "Receiver request failed. Check the local port and retry.";
+  } finally {
+    listenerBusy = false;
+    updateListenerControls();
+  }
+}
 let videoIssue: VideoIssue | null = null;
 let sourceSerial = "";
 let transport = "";
@@ -114,10 +249,18 @@ function drawFrame(frame: VideoFrame): void {
 }
 
 function renderConnectionState(): void {
-  let caption = "Waiting for phone";
+  let caption = "Listening for phone";
   let title = "XiaScreen Listening";
-  let subtitle = "Open Pair Phone (/pair) to scan the QR code or connect via USB — no Developer options required.";
-  if (videoIssue) {
+  let subtitle = "Select Pair Phone and scan the QR code, or connect via USB.";
+  if (listening === undefined && bridgeState === null) {
+    caption = "Connecting to receiver";
+    title = "Connecting to receiver";
+    subtitle = "Waiting for the local receiver status.";
+  } else if (listening === false && bridgeState === "idle") {
+    caption = "Disconnected";
+    title = "Phone listener off";
+    subtitle = "Select Connect on the PC to receive a phone.";
+  } else if (videoIssue) {
     caption = "Video unavailable";
     title = "Video unavailable";
     subtitle = videoIssue === "unsupported"
@@ -152,7 +295,17 @@ function renderReading(reading: StreamReading): void {
   const { resolution, displayedFps, incomingMbps } = reading;
   resolutionValue.textContent = resolution ? `${resolution.width} × ${resolution.height}` : "—";
   fpsValue.textContent = displayedFps === null ? "—" : displayedFps.toFixed(1);
-  bitrateValue.textContent = incomingMbps === null ? "—" : `${incomingMbps.toFixed(2)} Mbps`;
+  bitrateValue.textContent = incomingMbps === null ? "—" : incomingMbps.toFixed(2);
+  if (displayedFps !== null && Number.isFinite(displayedFps)) {
+    fpsHistory.push(displayedFps);
+    if (fpsHistory.length > HISTORY_LIMIT) fpsHistory.shift();
+  }
+  if (incomingMbps !== null && Number.isFinite(incomingMbps)) {
+    bitrateHistory.push(incomingMbps);
+    if (bitrateHistory.length > HISTORY_LIMIT) bitrateHistory.shift();
+  }
+  renderSparkline(fpsSparkLine, fpsSparkArea, fpsSparkEmpty, fpsHistory, 1);
+  renderSparkline(bitrateSparkLine, bitrateSparkArea, bitrateSparkEmpty, bitrateHistory, 0.25);
   const connection = transport === "usb" ? "USB" : transport === "wifi" ? "Wi-Fi" : "";
   const codec = videoCodec ? codecIdToLabel(videoCodec) : "";
   connectionValue.textContent = [connection, codec].filter(Boolean).join(" · ") || "—";
@@ -171,13 +324,19 @@ const audioLabels: Record<PlaybackState, string> = {
 
 function renderAudio(): void {
   if (!showMonitor) return;
-  const state = !audioTrack ? "waiting" : audioPlayer.state(performance.now());
+  if (!audioTrack) {
+    audioValue.textContent = "—";
+    enableAudioBtn.hidden = true;
+    muteBtn.hidden = true;
+    return;
+  }
+  const state = audioPlayer.state(performance.now());
   audioValue.textContent = audioTrack === "opus" ? `Opus · ${audioLabels[state]}` : audioLabels[state];
   enableAudioBtn.hidden = state !== "blocked";
-  muteBtn.hidden = !audioTrack || state === "disabled" || state === "blocked" || state === "unavailable";
+  muteBtn.hidden = state === "disabled" || state === "blocked" || state === "unavailable";
   if (!muteBtn.hidden) {
     const muted = audioPlayer.isMuted();
-    muteBtn.textContent = muted ? "Unmute" : "Mute";
+    setButtonLabel(muteBtn, muted ? "Unmute" : "Mute");
   }
 }
 
@@ -186,6 +345,7 @@ function resetMedia(): void {
   audioTrack = null;
   audioPlayer.reset();
   statWindow.reset(performance.now());
+  clearSparkHistory();
   hasDrawn = false;
   videoIssue = null;
   videoCodec = 0;
@@ -207,6 +367,7 @@ function updateVideoFormat(width: number, height: number, codec: number): void {
   hasDrawn = false;
   videoIssue = null;
   statWindow.reset(performance.now());
+  clearSparkHistory();
   renderReading(unknownReading);
   renderConnectionState();
 }
@@ -255,6 +416,9 @@ function videoCodecFromStatus(codec: unknown): number {
 function handleStatusMessage(message: StatusMessage): void {
   if (message.type !== "status" || !isBridgeState(message.state)) return;
   const next = message.state;
+  listening = typeof message.listening === "boolean" ? message.listening : undefined;
+  updateListenerControls();
+  if (!listenerBusy) connectionNotice.hidden = true;
   const serial = typeof message.serial === "string" ? message.serial : "";
   const link = message.transport === "usb" || message.transport === "wifi" ? message.transport : "";
   const changedSource = Boolean((sourceSerial && serial && sourceSerial !== serial) ||
@@ -324,6 +488,9 @@ function connectWebSocket(): void {
     ws = null;
     resetMedia();
     bridgeState = "reconnecting";
+    listening = undefined;
+    updateListenerControls();
+    connectionNotice.hidden = true;
     transport = "";
     sourceSerial = "";
     renderReading(unknownReading);
@@ -344,7 +511,7 @@ if (showMonitor) {
   const updateStatsVisibility = (): void => {
     statsPanel.hidden = !statsVisible;
     statsBtn.setAttribute("aria-expanded", String(statsVisible));
-    statsBtn.textContent = statsVisible ? "Hide stats" : "Show stats";
+    setButtonLabel(statsBtn, statsVisible ? "Hide stats" : "Show stats");
   };
   updateStatsVisibility();
   statsBtn.addEventListener("click", () => {
@@ -451,6 +618,10 @@ if (!isObsClean) {
     { passive: false },
   );
 
+  for (const action of listenerActions) {
+    element("btn-" + action).addEventListener("click", () => void controlListener(action));
+  }
+
   pairBtnEl.addEventListener("click", () => {
     window.open("/pair", "_blank", "noopener");
   });
@@ -458,7 +629,7 @@ if (!isObsClean) {
   screenOffBtnEl.addEventListener("click", () => {
     screenPowerOn = !screenPowerOn;
     sendJson({ type: "display_power", on: screenPowerOn });
-    screenOffBtnEl.textContent = screenPowerOn ? "Screen Off" : "Screen On";
+    setButtonLabel(screenOffBtnEl, screenPowerOn ? "Screen Off" : "Screen On");
   });
 
   backBtnEl.addEventListener("click", () => sendJson({ type: "back" }));

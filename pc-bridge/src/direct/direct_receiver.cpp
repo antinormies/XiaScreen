@@ -15,6 +15,7 @@ namespace works::dreamteam::xiascreen::direct {
 namespace {
 
 constexpr std::size_t kMaxPendingWrites = 128U;
+constexpr auto kDisconnectDrainTimeout = std::chrono::milliseconds{500};
 
 [[nodiscard]] std::optional<std::string> json_str(std::string_view json, std::string_view key) {
     const std::string needle = "\"" + std::string(key) + "\"";
@@ -144,7 +145,12 @@ void process_direct_control(
     const std::function<void()>& on_authenticated,
     std::string_view json,
     const std::function<void(std::string_view)>& send_control,
-    const std::function<void()>& close_peer) {
+    const std::function<void()>& close_peer,
+    const std::function<void()>& close_active_peer) {
+    if (!receiver->accepts_peer(conn_id)) {
+        close_peer();
+        return;
+    }
     const auto type = json_str(json, "type");
     if (!type.has_value()) {
         close_peer();
@@ -279,7 +285,7 @@ void process_direct_control(
                     transport_mode,
                     session_id,
                     send_control,
-                    close_peer,
+                    close_active_peer,
                     act_err)) {
                 send_control(
                     R"({"type":"auth_result","ok":false,"error":")" +
@@ -344,6 +350,7 @@ public:
           socket_(std::move(socket)),
           strand_(asio::make_strand(socket_.get_executor())),
           unauth_timer_(socket_.get_executor()),
+          drain_timer_(socket_.get_executor()),
           receiver_(std::move(receiver)),
           tls_(std::move(tls)) {
         std::error_code ep_ec;
@@ -375,6 +382,11 @@ public:
                         [weak_self]() {
                             if (auto self = weak_self.lock()) {
                                 self->close();
+                            }
+                        },
+                        [weak_self]() {
+                            if (auto self = weak_self.lock()) {
+                                self->close_gracefully();
                             }
                         });
                 },
@@ -428,7 +440,7 @@ public:
         auto self = shared_from_this();
         auto frame = protocol::encode_direct_control_json(json);
         asio::post(strand_, [this, self, frame = std::move(frame)]() {
-            if (closed_ || !tls_->handshake_complete()) {
+            if (closed_ || graceful_close_ || !tls_->handshake_complete()) {
                 return;
             }
             const auto res = tls_->encrypt_plaintext(frame);
@@ -442,7 +454,18 @@ public:
 
     void close() {
         auto self = shared_from_this();
-        asio::post(strand_, [this, self]() { close_on_strand("closed"); });
+        asio::post(strand_, [this, self]() {
+            // Listener shutdown also closes every peer. Keep an explicit disconnect
+            // in flight until its write completes or the drain timer fires.
+            if (!graceful_close_) close_on_strand("closed");
+        });
+    }
+
+    // Explicit PC disconnect: flush already-queued writes (including the final disconnect
+    // control frame) with a short bounded timeout before closing the socket.
+    void close_gracefully() {
+        auto self = shared_from_this();
+        asio::post(strand_, [this, self]() { begin_graceful_close_on_strand(); });
     }
 
 private:
@@ -451,7 +474,7 @@ private:
         socket_.async_read_some(
             asio::buffer(read_buf_.data(), read_buf_.size()),
             asio::bind_executor(strand_, [this, self](std::error_code ec, std::size_t n) {
-                if (closed_) {
+                if (closed_ || graceful_close_) {
                     return;
                 }
                 if (ec) {
@@ -522,8 +545,38 @@ private:
                 if (!write_queue_.empty()) {
                     write_queue_.pop_front();
                 }
+                if (write_queue_.empty() && graceful_close_) {
+                    close_on_strand("closed");
+                    return;
+                }
                 do_write();
             }));
+    }
+
+    void begin_graceful_close_on_strand() {
+        if (closed_ || graceful_close_) {
+            return;
+        }
+        graceful_close_ = true;
+        // Stop accepting new inbound work and release the active session immediately,
+        // without waiting for the final disconnect control to drain.
+        std::error_code ec;
+        socket_.shutdown(asio::ip::tcp::socket::shutdown_receive, ec);
+        receiver_->on_peer_closed(conn_id_, "closed");
+        if (closed_) {
+            return;
+        }
+        if (write_queue_.empty()) {
+            close_on_strand("closed");
+            return;
+        }
+        auto self = shared_from_this();
+        drain_timer_.expires_after(kDisconnectDrainTimeout);
+        drain_timer_.async_wait(asio::bind_executor(strand_, [this, self](std::error_code timer_ec) {
+            if (!timer_ec && !closed_ && graceful_close_) {
+                close_on_strand("disconnect drain timeout");
+            }
+        }));
     }
 
     void arm_unauth_timer(std::chrono::seconds duration) {
@@ -553,6 +606,7 @@ private:
         }
         closed_ = true;
         unauth_timer_.cancel();
+        drain_timer_.cancel();
         if (counted_as_unauth_) {
             counted_as_unauth_ = false;
             receiver_->on_unauthenticated_peer_removed();
@@ -567,6 +621,7 @@ private:
     asio::ip::tcp::socket socket_;
     asio::strand<asio::any_io_executor> strand_;
     asio::steady_timer unauth_timer_;
+    asio::steady_timer drain_timer_;
     std::shared_ptr<DirectReceiver> receiver_;
     std::unique_ptr<TlsSessionEngine> tls_;
     std::unique_ptr<protocol::DirectFrameDecoder> decoder_;
@@ -578,6 +633,7 @@ private:
     bool counted_as_unauth_ = true;
     bool writing_ = false;
     bool authenticated_ = false;
+    bool graceful_close_ = false;
     bool closed_ = false;
 };
 
@@ -645,6 +701,11 @@ void DirectLinkPeer::handle_control_json(std::string_view json) {
         [weak_self](std::string_view reply) {
             if (auto self = weak_self.lock()) {
                 self->send_control_json(reply);
+            }
+        },
+        [weak_self]() {
+            if (auto self = weak_self.lock()) {
+                self->close();
             }
         },
         [weak_self]() {
@@ -746,6 +807,8 @@ DirectReceiver::~DirectReceiver() {
 }
 
 bool DirectReceiver::start(std::string& error_out) {
+    error_out.clear();
+    if (listening()) return true;
     std::error_code ec;
     const auto addr = asio::ip::make_address(bind_host_, ec);
     if (ec) {
@@ -754,36 +817,34 @@ bool DirectReceiver::start(std::string& error_out) {
     }
 
     const asio::ip::tcp::endpoint ep(addr, requested_port_);
-    acceptor_.open(ep.protocol(), ec);
+    // A failed bind must leave the receiver retryable from the local controls.
+    asio::ip::tcp::acceptor listener(io_);
+    listener.open(ep.protocol(), ec);
+    if (!ec) listener.set_option(asio::ip::tcp::acceptor::reuse_address(true), ec);
+    if (!ec) listener.bind(ep, ec);
+    if (!ec) listener.listen(16, ec);
+    const auto port = ec ? 0 : listener.local_endpoint(ec).port();
     if (ec) {
-        error_out = "Failed to open direct TLS acceptor: " + ec.message();
-        return false;
-    }
-    acceptor_.set_option(asio::ip::tcp::acceptor::reuse_address(true), ec);
-    acceptor_.bind(ep, ec);
-    if (ec) {
-        error_out = "Failed to bind direct TLS receiver on " + bind_host_ + ":" +
+        error_out = "Failed to listen on " + bind_host_ + ":" +
                     std::to_string(requested_port_) + ": " + ec.message();
         return false;
     }
-    acceptor_.listen(16, ec);
-    if (ec) {
-        error_out = "Failed to listen on direct TLS receiver: " + ec.message();
-        return false;
-    }
-
-    bound_port_ = acceptor_.local_endpoint(ec).port();
+    acceptor_ = std::move(listener);
+    bound_port_ = static_cast<std::uint16_t>(port);
     stopped_ = false;
     do_accept();
     schedule_periodic_tick();
     return true;
 }
 
-void DirectReceiver::stop() {
+void DirectReceiver::stop(StopReason reason) {
     if (stopped_) {
         return;
     }
     stopped_ = true;
+    ++generation_;
+    first_peer_id_ = next_conn_id_.load();
+    bound_port_ = 0;
     std::error_code ec;
     tick_timer_.cancel();
     acceptor_.close(ec);
@@ -801,20 +862,12 @@ void DirectReceiver::stop() {
         }
         link_peers_.clear();
     }
-    std::string active_device_id;
-    {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        active_device_id = snapshot_.device_id;
-    }
-    if (!active_device_id.empty()) {
-        pairing_store_->revoke_session_only_device(active_device_id);
-    }
-
+    pairing_store_->cancel_listener_pairings(reason == StopReason::Reconnect);
     for (const auto& p : tcp_to_close) p->close();
     for (const auto& p : link_to_close) p->close();
 
     std::lock_guard<std::mutex> lock(state_mutex_);
-    clear_active_session_locked("Direct receiver stopped.");
+    clear_active_session_locked("Disconnected. Select Connect to listen for a phone.");
 }
 
 void DirectReceiver::do_accept() {
@@ -822,8 +875,8 @@ void DirectReceiver::do_accept() {
         return;
     }
     auto self = shared_from_this();
-    acceptor_.async_accept([this, self](std::error_code ec, asio::ip::tcp::socket sock) {
-        if (stopped_) {
+    acceptor_.async_accept([this, self, generation = generation_](std::error_code ec, asio::ip::tcp::socket sock) {
+        if (stopped_ || generation != generation_) {
             return;
         }
         if (!ec) {
@@ -863,8 +916,8 @@ void DirectReceiver::schedule_periodic_tick() {
     }
     tick_timer_.expires_after(std::chrono::milliseconds{500});
     auto self = shared_from_this();
-    tick_timer_.async_wait([this, self](std::error_code ec) {
-        if (ec || stopped_) {
+    tick_timer_.async_wait([this, self, generation = generation_](std::error_code ec) {
+        if (ec || stopped_ || generation != generation_) {
             return;
         }
         pairing_store_->expire_stale_pending();
@@ -905,6 +958,10 @@ std::shared_ptr<DirectLinkPeer> DirectReceiver::attach_byte_link(
     ChannelKind kind,
     std::shared_ptr<DirectByteLink> link,
     std::string& error_out) {
+    if (stopped_) {
+        error_out = "Phone listener disconnected";
+        return nullptr;
+    }
     auto tls = TlsSessionEngine::create(
         identity_.server_ssl_ctx(),
         TlsSessionEngine::Role::Server,
@@ -996,6 +1053,10 @@ bool DirectReceiver::try_activate_session(
     std::function<void()> close_fn,
     std::string& error_out) {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!accepts_peer(conn_id)) {
+        error_out = "Phone listener disconnected";
+        return false;
+    }
     if (active_conn_id_ != 0U && active_conn_id_ != conn_id) {
         error_out = "Another paired phone is already sharing to this PC";
         return false;
@@ -1291,7 +1352,8 @@ void DirectReceiver::publish_status_locked(std::string_view message) {
 
     if (ws_server_) {
         std::ostringstream oss;
-        oss << R"({"type":"status","state":")" << watchdog::to_string(reported_state)
+        oss << R"({"type":"status","listening":)" << (listening() ? "true" : "false")
+            << R"(,"state":")" << watchdog::to_string(reported_state)
             << R"(","serial":")" << status::escape_json_string(snapshot_.device_id)
             << R"(","deviceName":")" << status::escape_json_string(snapshot_.device_name)
             << R"(","transport":")" << status::escape_json_string(snapshot_.transport)
@@ -1304,7 +1366,7 @@ void DirectReceiver::publish_status_locked(std::string_view message) {
     }
     if (native_sink_) {
         native_sink_->on_session_status(
-            watchdog::to_string(reported_state),
+            stopped_ ? "disconnected" : watchdog::to_string(reported_state),
             snapshot_.device_name,
             snapshot_.transport,
             message);

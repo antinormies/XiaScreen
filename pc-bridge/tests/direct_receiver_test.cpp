@@ -340,6 +340,64 @@ TEST(DirectReceiverTest, PairingStoreEnforcesSingleUseExpiryApprovalPersistenceA
     std::filesystem::remove_all(tmp_dir, ec);
 }
 
+TEST(DirectReceiverTest, ListenerCanStopFailToRebindAndResumeWithoutRevivingTemporaryTrust) {
+    asio::io_context io;
+    std::string err;
+    auto id = DirectIdentity::create_ephemeral(err);
+    ASSERT_TRUE(id) << err;
+    auto store = std::make_shared<PairingStore>(
+        std::filesystem::path{}, id->pc_id(), "PC", id->cert_sha256_hex());
+    auto sink = std::make_shared<RecordingNativeSink>();
+    using Tcp = asio::ip::tcp;
+    const auto loopback = asio::ip::address_v4::loopback();
+    Tcp::acceptor blocker(io, {loopback, 0});
+    const auto endpoint = blocker.local_endpoint();
+    const auto receiver = std::make_shared<DirectReceiver>(
+        io, "127.0.0.1", endpoint.port(), std::move(*id), store, session::StreamOptions{}, nullptr, sink);
+    EXPECT_FALSE(receiver->start(err));
+    EXPECT_FALSE(receiver->listening());
+    blocker.close();
+    ASSERT_TRUE(receiver->start(err)) << err;
+    ASSERT_TRUE(receiver->start(err)) << err;
+    EXPECT_TRUE(receiver->listening());
+    auto invite = store->create_invitation("127.0.0.1", receiver->bound_port());
+    for (const bool remember : {true, false}) {
+        const auto req = store->submit_pending_pairing(remember ? "saved" : "temp", "Phone", "123456", remember, {});
+        ASSERT_TRUE(store->decide_pending_pairing(req, true));
+    }
+    const auto pending = store->submit_pending_pairing("pending", "Phone", "654321", false, {});
+    std::string session_id;
+    ASSERT_TRUE(receiver->try_activate_session(1, store->list_paired_devices().back(), "wifi", session_id,
+                                               {}, {}, err));
+    receiver->stop(DirectReceiver::StopReason::Reconnect);
+    EXPECT_EQ(store->list_paired_devices().size(), 2U);
+    EXPECT_FALSE(store->consume_invitation_token(invite.token));
+    ASSERT_TRUE(receiver->start(err)) << err;
+    receiver->stop();
+    receiver->stop();
+    EXPECT_FALSE(receiver->listening());
+    EXPECT_EQ(receiver->bound_port(), 0);
+    EXPECT_FALSE(receiver->has_active_session());
+    EXPECT_EQ(sink->last_state, "disconnected");
+    EXPECT_FALSE(store->consume_invitation_token(invite.token));
+    EXPECT_FALSE(store->decide_pending_pairing(pending, true));
+    ASSERT_EQ(store->list_paired_devices().size(), 1U);
+    EXPECT_EQ(store->list_paired_devices().front().device_id, "saved");
+    std::error_code ec;
+    Tcp::socket closed(io);
+    closed.connect(endpoint, ec);
+    EXPECT_TRUE(ec);
+    // Restart before old accept and timer cancellation handlers have run.
+    ASSERT_TRUE(receiver->start(err)) << err;
+    Tcp::socket client(io);
+    client.connect(endpoint, ec);
+    EXPECT_FALSE(ec);
+    io.poll();
+    EXPECT_TRUE(receiver->listening());
+    receiver->stop();
+    io.poll();
+}
+
 TEST(DirectReceiverTest, EndToEndLoopbackTls13PairingAuthMediaAndForget) {
     asio::io_context io;
     auto work = asio::make_work_guard(io);
@@ -970,6 +1028,66 @@ TEST(DirectReceiverTest, RejectsUnverifiedUsbNetClaimOnTcpAndBoundsUnauthenticat
     }
 
     receiver->stop();
+    work.reset();
+    io.stop();
+}
+
+TEST(DirectReceiverTest, ExplicitPcDisconnectDrainsQueuedTlsControlAndStopsReceiver) {
+    asio::io_context io;
+    auto work = asio::make_work_guard(io);
+    std::string err;
+
+    auto id = DirectIdentity::create_ephemeral(err);
+    ASSERT_TRUE(id.has_value()) << err;
+    const std::string pc_fp = id->cert_sha256_hex();
+
+    auto store = std::make_shared<PairingStore>(std::filesystem::path{}, id->pc_id(), "DiscPC", pc_fp, true);
+    std::string token;
+    (void)store->submit_pending_pairing(
+        "disc-phone", "Disc Phone", "123-456", false, [&](ApprovalDecision, std::string t) {
+            token = std::move(t);
+        });
+    ASSERT_FALSE(token.empty());
+
+    auto receiver = std::make_shared<DirectReceiver>(
+        io, "127.0.0.1", 0, std::move(*id), store, session::StreamOptions{}, nullptr, nullptr);
+    ASSERT_TRUE(receiver->start(err)) << err;
+    const std::uint16_t port = receiver->bound_port();
+    std::jthread io_thread([&io](std::stop_token stop) {
+        std::stop_callback on_stop(stop, [&io] { io.stop(); });
+        io.run();
+    });
+
+    PinnedLoopbackClient client(port, pc_fp);
+    ASSERT_TRUE(client.connect_and_handshake(err)) << err;
+    const std::string auth_json =
+        R"({"type":"auth_request","deviceId":"disc-phone","deviceToken":")" + token + R"(","transport":"wifi"})";
+    ASSERT_TRUE(client.send_frame(protocol::encode_direct_control_json(auth_json), err));
+    const auto auth_resp = client.read_control_json();
+    ASSERT_TRUE(auth_resp.has_value());
+    ASSERT_NE(auth_resp->find(R"("ok":true)"), std::string::npos);
+
+    // Queue both writes in one handler, then stop exactly as the PC controls do.
+    // No write completion can interleave on this single-threaded io_context.
+    asio::post(io, [receiver] {
+        receiver->request_keyframe();
+        receiver->disconnect_active("PC disconnect requested");
+        receiver->stop();
+    });
+
+    // Active session is released immediately, before the write drain completes.
+    ASSERT_TRUE(wait_for([&]() { return !receiver->has_active_session(); }));
+    // Explicit disconnect revokes session-only trust immediately (no reconnect grace).
+    EXPECT_FALSE(store->authenticate_device("disc-phone", token).has_value());
+
+    EXPECT_NE(client.read_control_json().value_or("").find("request_keyframe"), std::string::npos);
+    EXPECT_NE(client.read_control_json().value_or("").find(R"("type":"disconnect")"), std::string::npos);
+    // Socket closes after the final control drains.
+    EXPECT_FALSE(client.read_control_json().has_value());
+
+    client.close();
+    EXPECT_FALSE(receiver->listening());
+    EXPECT_FALSE(receiver->has_active_session());
     work.reset();
     io.stop();
 }

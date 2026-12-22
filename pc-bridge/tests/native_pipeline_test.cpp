@@ -1,6 +1,7 @@
 #include "native/latest_frame_mailbox.hpp"
 #include "native/native_media_sink.hpp"
 #include "native/native_stats.hpp"
+#include "native/sidebar_state.hpp"
 #include "native/video_config_merger.hpp"
 #include "native/viewport_math.hpp"
 #include "native/wifi_frame_pacer.hpp"
@@ -727,6 +728,53 @@ TEST(NativePipelineTest, ScrcpySessionForwardsRawPacketsDirectlyToNativeSinkWith
     EXPECT_EQ(sink->video_config_packets_, 1);
     EXPECT_EQ(sink->video_keyframes_, 1);
     EXPECT_EQ(sink->video_bytes_, cfg_bytes.size() + key_bytes.size());
+}
+
+TEST(NativeSidebarTest, ListenerControlsFollowConnectionState) {
+    // Listener off: only Connect and Check connection apply.
+    for (const std::string_view off : {std::string_view{"disconnected"}, std::string_view{"error"},
+                                       std::string_view{""}}) {
+        const auto states = native::listener_control_states(off, true);
+        EXPECT_TRUE(states[0]) << off;
+        EXPECT_FALSE(states[1]) << off;
+        EXPECT_TRUE(states[2]) << off;
+        EXPECT_FALSE(states[3]) << off;
+    }
+    // Listener on: Connect is unavailable; Reconnect, Check and Disconnect apply.
+    for (const std::string_view on : {std::string_view{"idle"}, std::string_view{"connecting"},
+                                      std::string_view{"streaming"}, std::string_view{"reconnecting"}}) {
+        const auto states = native::listener_control_states(on, true);
+        EXPECT_FALSE(states[0]) << on;
+        EXPECT_TRUE(states[1]) << on;
+        EXPECT_TRUE(states[2]) << on;
+        EXPECT_TRUE(states[3]) << on;
+    }
+    // Without a listener callback no control is actionable.
+    for (const auto enabled : native::listener_control_states("idle", false)) {
+        EXPECT_FALSE(enabled);
+    }
+    EXPECT_FALSE(native::listener_action_enabled("idle", 0, true));
+    EXPECT_TRUE(native::listener_action_enabled("idle", 3, true));
+    EXPECT_FALSE(native::listener_action_enabled("idle", 4, true));
+}
+
+TEST(NativeSidebarTest, StatusAndStreamLabelsAvoidPlaceholderInternals) {
+    EXPECT_EQ(native::status_label("idle", "Listening for a phone."), "LISTENING");
+    EXPECT_EQ(native::status_label("connecting", "Pair request from Pixel | Code 123456"), "PAIRING");
+    EXPECT_EQ(native::status_label("connecting", "Paired phone connected"), "CONNECTING");
+    EXPECT_EQ(native::status_label("streaming", "Live 1920x1080"), "LIVE");
+    EXPECT_EQ(native::status_label("disconnected", "Disconnected."), "DISCONNECTED");
+    EXPECT_EQ(native::status_label("error", "Cannot open listener."), "ERROR");
+    EXPECT_EQ(native::status_label("", ""), "WAITING");
+
+    EXPECT_EQ(native::format_decoder_label("pending"), "--");
+    EXPECT_EQ(native::format_decoder_label("vaapi"), "VA-API");
+    EXPECT_EQ(native::format_decoder_label("software"), "FFmpeg SW");
+    EXPECT_EQ(native::format_renderer_label("opengl"), "OpenGL");
+    EXPECT_EQ(native::format_renderer_label(""), "--");
+    EXPECT_EQ(native::format_codec_label(""), "--");
+    EXPECT_EQ(native::format_codec_label("h264"), "H.264");
+    EXPECT_EQ(native::format_codec_label("h265"), "H.265");
 }
 
 #ifdef XIASCREEN_HAS_NATIVE_VIEWER

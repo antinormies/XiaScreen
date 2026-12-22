@@ -90,9 +90,59 @@ if(PkgConfig_FOUND)
     endif()
 endif()
 
+set(XIASCREEN_HAS_STUDIO OFF)
+set(XIASCREEN_STUDIO_SOURCES "")
+set(XIASCREEN_STUDIO_LIBS "")
+set(XIASCREEN_STUDIO_INCLUDE_DIRS "")
+
+if(PkgConfig_FOUND)
+    pkg_check_modules(FFMPEG_STUDIO_PKG QUIET IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+    if(FFMPEG_STUDIO_PKG_FOUND)
+        set(XIASCREEN_HAS_STUDIO ON)
+        list(APPEND XIASCREEN_STUDIO_LIBS PkgConfig::FFMPEG_STUDIO_PKG)
+    endif()
+endif()
+
+if(NOT XIASCREEN_HAS_STUDIO)
+    find_path(FFMPEG_STUDIO_INCLUDE_DIR libavformat/avformat.h)
+    find_library(FFMPEG_AVFORMAT_LIB avformat)
+    find_library(FFMPEG_AVCODEC_LIB avcodec)
+    find_library(FFMPEG_AVUTIL_LIB avutil)
+    find_library(FFMPEG_SWSCALE_LIB swscale)
+    find_library(FFMPEG_SWRESAMPLE_LIB swresample)
+    if(FFMPEG_STUDIO_INCLUDE_DIR AND FFMPEG_AVFORMAT_LIB AND FFMPEG_AVCODEC_LIB AND FFMPEG_AVUTIL_LIB AND FFMPEG_SWSCALE_LIB AND FFMPEG_SWRESAMPLE_LIB)
+        set(XIASCREEN_HAS_STUDIO ON)
+        list(APPEND XIASCREEN_STUDIO_INCLUDE_DIRS "${FFMPEG_STUDIO_INCLUDE_DIR}")
+        list(APPEND XIASCREEN_STUDIO_LIBS
+            "${FFMPEG_AVFORMAT_LIB}"
+            "${FFMPEG_AVCODEC_LIB}"
+            "${FFMPEG_AVUTIL_LIB}"
+            "${FFMPEG_SWSCALE_LIB}"
+            "${FFMPEG_SWRESAMPLE_LIB}"
+        )
+    endif()
+endif()
+
+if(XIASCREEN_HAS_STUDIO)
+    list(APPEND XIASCREEN_STUDIO_SOURCES
+        src/studio/studio_protocol.cpp
+        src/studio/studio_audio_mixer.cpp
+        src/studio/studio_compositor.cpp
+        src/studio/studio_broadcast.cpp
+        src/studio/studio_engine.cpp
+    )
+    if(NOT XIASCREEN_HAS_NATIVE_VIEWER)
+        list(APPEND XIASCREEN_STUDIO_SOURCES src/native/ffmpeg_decoders.cpp)
+    endif()
+    message(STATUS "XiaScreen Native Studio Media Pipeline: ENABLED (libavformat + libavcodec + libswscale)")
+else()
+    message(STATUS "XiaScreen Native Studio Media Pipeline: DISABLED (FFmpeg libavformat/libswscale not found)")
+endif()
+
 add_library(xiascreen_bridge_lib STATIC
     ${PC_BRIDGE_PLATFORM_SOURCES}
     ${XIASCREEN_NATIVE_SOURCES}
+    ${XIASCREEN_STUDIO_SOURCES}
     src/adb/adb_client.cpp
     src/adb/companion_reverse_manager.cpp
     src/direct/direct_receiver.cpp
@@ -116,15 +166,27 @@ if(XIASCREEN_NATIVE_INCLUDE_DIRS)
     target_include_directories(xiascreen_bridge_lib SYSTEM PUBLIC ${XIASCREEN_NATIVE_INCLUDE_DIRS})
 endif()
 
+if(XIASCREEN_STUDIO_INCLUDE_DIRS)
+    target_include_directories(xiascreen_bridge_lib SYSTEM PUBLIC ${XIASCREEN_STUDIO_INCLUDE_DIRS})
+endif()
+
 target_link_libraries(xiascreen_bridge_lib
     PUBLIC
         xiascreen_core
         asio_standalone
         ${XIASCREEN_DIRECT_LIBS}
         ${XIASCREEN_NATIVE_LIBS}
+        ${XIASCREEN_STUDIO_LIBS}
     PRIVATE
         xiascreen_warnings
 )
+
+if(XIASCREEN_HAS_STUDIO)
+    target_compile_definitions(xiascreen_bridge_lib PUBLIC XIASCREEN_HAS_STUDIO=1)
+    if(_have_sdl3)
+        target_compile_definitions(xiascreen_bridge_lib PUBLIC XIASCREEN_HAS_STUDIO_SDL3=1)
+    endif()
+endif()
 
 if(XIASCREEN_HAS_LIBUSB)
     target_compile_definitions(xiascreen_bridge_lib PUBLIC XIASCREEN_HAS_LIBUSB=1)
@@ -152,7 +214,24 @@ target_link_libraries(xiascreen
         xiascreen_warnings
 )
 
+if(XIASCREEN_HAS_STUDIO)
+    add_executable(xiascreen-studio
+        src/studio/studio_main.cpp
+    )
+
+    target_link_libraries(xiascreen-studio
+        PRIVATE
+            xiascreen_bridge_lib
+            xiascreen_warnings
+    )
+endif()
+
 if(XIASCREEN_BUILD_TESTS)
+    set(XIASCREEN_STUDIO_TEST_SOURCES "")
+    if(XIASCREEN_HAS_STUDIO)
+        list(APPEND XIASCREEN_STUDIO_TEST_SOURCES tests/studio_pipeline_test.cpp)
+    endif()
+
     add_executable(xiascreen_bridge_tests
         tests/adb_parser_test.cpp
         tests/companion_reverse_manager_test.cpp
@@ -164,6 +243,7 @@ if(XIASCREEN_BUILD_TESTS)
         tests/platform_timing_test.cpp
         tests/status_http_server_test.cpp
         tests/stream_controls_test.cpp
+        ${XIASCREEN_STUDIO_TEST_SOURCES}
     )
 
     target_link_libraries(xiascreen_bridge_tests

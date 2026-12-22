@@ -655,6 +655,28 @@ bool PairingStore::forget_device(std::string_view device_id) {
     return false;
 }
 
+void PairingStore::cancel_listener_pairings(bool reconnecting) {
+    std::vector<PendingEntry> cancelled;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        invitation_.reset();
+        cancelled.swap(pending_);
+        if (reconnecting) {
+            for (auto& device : devices_) {
+                if (!device.persistent && device.session_active) {
+                    device.session_active = false;
+                    device.session_only_expires_at = std::chrono::steady_clock::now() + kSessionOnlyReconnectGrace;
+                }
+            }
+        } else {
+            std::erase_if(devices_, [](const StoredDevice& d) { return !d.persistent; });
+        }
+    }
+    for (auto& entry : cancelled) {
+        if (entry.callback) entry.callback(ApprovalDecision::Rejected, {});
+    }
+}
+
 void PairingStore::forget_all() {
     std::lock_guard<std::mutex> lock(mutex_);
     devices_.clear();
