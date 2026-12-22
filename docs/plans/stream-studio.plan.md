@@ -67,9 +67,11 @@ Electron Main (stream-template/)     C++20 xiascreen-studio helper
 Electron Renderer (Studio UI)
   - Pane 1: Phone Preview canvas (PhonePreviewFrame only; placeholder when idle)
   - Pane 2: Camera + Avatar Preview canvas (program PreviewFrame / local compositor)
-  - Sidebar: Studio Monitor, Phone Capture pairing/controls, Camera, Scene
-    (camera/avatar only), Audio Mixer (mic/TTS/master), Livestream RTMPS,
-    Live chat AI, Effect/background, Avatar, Speech/TTS
+  - Side menu (replaces a top menu bar so the window stays clean when shared); each
+    item opens one hideable panel, grouped by function:
+    Sources (Android, Camera, Avatar), Program (Scene, Audio),
+    Assistant (Chat AI, Voice), Output (Livestream, Monitor)
+  - Android menu holds every phone connection, pairing and USB control
   - F12/Streaming mode: Camera + Avatar program view only (clean OBS capture)
 ```
 
@@ -151,7 +153,7 @@ Electron Renderer (Studio UI)
   - UI shows **PHONE PREVIEW** pane (placeholder "Waiting for phone video") and a
     separate **CAMERA + AVATAR PREVIEW** pane with the real program preview.
   - Camera start works (`HD Camera · 1280×720`, MediaPipe model ready, avatar ready).
-  - Sidebar exposes Camera, Background & Effect, Avatar, Camera + Avatar Scene,
+  - Sidebar (before the grouped side menu) exposed Camera, Background & Effect, Avatar, Camera + Avatar Scene,
     Livestream (RTMPS), Streaming, Phone Capture in a discoverable order.
   - F12 / Streaming mode hides sidebar and Phone Preview, shows only the Camera +
     Avatar program frame; `PreviewTransform` now preserves normalized camera/avatar
